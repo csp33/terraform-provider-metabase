@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/csp33/terraform-provider-metabase/sdk/metabase"
@@ -16,13 +17,19 @@ import (
 
 type PermissionGroupRepository struct {
 	client *metabase.MetabaseAPIClient
+	// all holds every group by id.
+	all *metabase.Snapshot[map[string]*dtos.PermissionGroupDTO]
 }
 
 func NewPermissionGroupRepository(client *metabase.MetabaseAPIClient) *PermissionGroupRepository {
-	return &PermissionGroupRepository{client: client}
+	return &PermissionGroupRepository{
+		client: client,
+		all:    metabase.SharedSnapshot[map[string]*dtos.PermissionGroupDTO](client, "permission groups"),
+	}
 }
 
 func (r *PermissionGroupRepository) Create(ctx context.Context, name string) (*dtos.PermissionGroupDTO, error) {
+	defer r.all.Invalidate()
 	body := map[string]string{"name": name}
 	resp, err := r.client.Post(ctx, "/api/permissions/group", body)
 	if err != nil {
@@ -43,21 +50,29 @@ func (r *PermissionGroupRepository) Create(ctx context.Context, name string) (*d
 	return &res, nil
 }
 
-// FindByName returns the group with the given exact name, or nil if none exists.
-func (r *PermissionGroupRepository) FindByName(ctx context.Context, name string) (*dtos.PermissionGroupDTO, error) {
+func (r *PermissionGroupRepository) list(ctx context.Context) ([]*dtos.PermissionGroupDTO, error) {
 	resp, err := r.client.Get(ctx, "/api/permissions/group")
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 
-	var groups []dtos.PermissionGroupDTO
+	var groups []*dtos.PermissionGroupDTO
 	if err := json.NewDecoder(resp.Body).Decode(&groups); err != nil {
 		return nil, fmt.Errorf("failed to decode group list: %w", err)
 	}
-	for i := range groups {
-		if groups[i].Name == name {
-			return &groups[i], nil
+	return groups, nil
+}
+
+// FindByName returns the group with the given exact name, or nil if none exists.
+func (r *PermissionGroupRepository) FindByName(ctx context.Context, name string) (*dtos.PermissionGroupDTO, error) {
+	groups, err := r.list(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, g := range groups {
+		if g.Name == name {
+			return g, nil
 		}
 	}
 	return nil, nil
@@ -73,6 +88,30 @@ func (r *PermissionGroupRepository) nameInUseError(ctx context.Context, name str
 		)
 	}
 	return fmt.Errorf("a permission group named %q already exists; import it with `terraform import metabase_permission_group.<name> <id>` instead of creating it", name)
+}
+
+// GetShared returns the group from ONE listing of all groups, shared between
+// resources. A group the listing does not have is asked for by id, so what counts
+// as "not found" is the same as in Get.
+func (r *PermissionGroupRepository) GetShared(ctx context.Context, id string) (*dtos.PermissionGroupDTO, error) {
+	groups, err := r.all.Get(ctx, 0, func(ctx context.Context) (map[string]*dtos.PermissionGroupDTO, error) {
+		groups, err := r.list(ctx)
+		if err != nil {
+			return nil, err
+		}
+		byId := make(map[string]*dtos.PermissionGroupDTO, len(groups))
+		for _, g := range groups {
+			byId[strconv.Itoa(g.Id)] = g
+		}
+		return byId, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if group, ok := groups[id]; ok {
+		return group, nil
+	}
+	return r.Get(ctx, id)
 }
 
 func (r *PermissionGroupRepository) Get(ctx context.Context, id string) (*dtos.PermissionGroupDTO, error) {
@@ -92,6 +131,7 @@ func (r *PermissionGroupRepository) Get(ctx context.Context, id string) (*dtos.P
 
 func (r *PermissionGroupRepository) Update(ctx context.Context, id string, name string) (bool, error) {
 	path := fmt.Sprintf("/api/permissions/group/%s", id)
+	defer r.all.Invalidate()
 	body := map[string]string{"name": name}
 
 	resp, err := r.client.Put(ctx, path, body)
@@ -105,6 +145,7 @@ func (r *PermissionGroupRepository) Update(ctx context.Context, id string, name 
 
 func (r *PermissionGroupRepository) Delete(ctx context.Context, id string) error {
 	path := fmt.Sprintf("/api/permissions/group/%s", id)
+	defer r.all.Invalidate()
 	resp, err := r.client.Delete(ctx, path)
 	if err != nil {
 		// Idempotent delete: if the group is already gone, treat as success.

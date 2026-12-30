@@ -24,10 +24,14 @@ type dataGraph struct {
 
 type DatabasePermissionRepository struct {
 	client *metabase.MetabaseAPIClient
+	graph  *metabase.Snapshot[*dataGraph]
 }
 
 func NewDatabasePermissionRepository(client *metabase.MetabaseAPIClient) *DatabasePermissionRepository {
-	return &DatabasePermissionRepository{client: client}
+	return &DatabasePermissionRepository{
+		client: client,
+		graph:  metabase.SharedSnapshot[*dataGraph](client, "permissions graph"),
+	}
 }
 
 func (r *DatabasePermissionRepository) get(ctx context.Context) (*dataGraph, error) {
@@ -44,9 +48,9 @@ func (r *DatabasePermissionRepository) get(ctx context.Context) (*dataGraph, err
 }
 
 // Get returns the create_queries level for a group/database edge; found is false
-// when there is no entry.
+// when there is no entry. The graph is shared between resources.
 func (r *DatabasePermissionRepository) Get(ctx context.Context, groupId string, databaseId string) (createQueries string, found bool, err error) {
-	g, err := r.get(ctx)
+	g, err := r.graph.Get(ctx, 0, r.get)
 	if err != nil {
 		return "", false, err
 	}
@@ -68,6 +72,7 @@ func (r *DatabasePermissionRepository) putEdge(ctx context.Context, groupId stri
 	// Serialize in-process: the read-modify-write races on the shared revision id.
 	permissionsGraphMu.Lock()
 	defer permissionsGraphMu.Unlock()
+	defer r.graph.Invalidate()
 
 	for attempt := 1; ; attempt++ {
 		g, err := r.get(ctx)
@@ -78,8 +83,9 @@ func (r *DatabasePermissionRepository) putEdge(ctx context.Context, groupId stri
 			"revision": g.Revision,
 			"groups":   map[string]any{groupId: map[string]any{databaseId: entry}},
 		}
-		_, err = r.client.Put(ctx, "/api/permissions/graph", body)
+		resp, err := r.client.Put(ctx, "/api/permissions/graph", body)
 		if err == nil {
+			resp.Body.Close()
 			return nil
 		}
 		if attempt < graphMaxAttempts && isRetryableGraphError(err) {

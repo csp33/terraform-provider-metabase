@@ -69,7 +69,7 @@ func NewPermissionGroup() resource.Resource {
 				return
 			}
 
-			getResponse, err := permissionGroup.repository.Get(ctx, plan.Id.ValueString())
+			getResponse, err := permissionGroup.repository.GetShared(ctx, plan.Id.ValueString())
 
 			if err != nil {
 				// Deleted out-of-band (404): drop from state so it's recreated.

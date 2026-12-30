@@ -16,26 +16,91 @@ import (
 
 type UserPermissionGroupMembershipRepository struct {
 	client *metabase.MetabaseAPIClient
+	// all holds every membership. Metabase has no endpoint for one of them.
+	all *metabase.Snapshot[*membershipIndex]
 }
 
+// membershipIndex is the full list of memberships, by id and by user and group.
+type membershipIndex struct {
+	byId   map[string]*dtos.UserPermissionGroupMembershipDTO
+	byPair map[string]*dtos.UserPermissionGroupMembershipDTO
+}
+
+func membershipPair(userId, groupId string) string { return userId + ":" + groupId }
+
 func NewUserPermissionGroupMembershipRepository(client *metabase.MetabaseAPIClient) *UserPermissionGroupMembershipRepository {
-	return &UserPermissionGroupMembershipRepository{client: client}
+	return &UserPermissionGroupMembershipRepository{
+		client: client,
+		all:    metabase.SharedSnapshot[*membershipIndex](client, "memberships"),
+	}
+}
+
+func (r *UserPermissionGroupMembershipRepository) list(ctx context.Context) (*membershipIndex, error) {
+	resp, err := r.client.Get(ctx, "/api/permissions/membership")
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	var res map[string][]*dtos.UserPermissionGroupMembershipDTO
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		return nil, fmt.Errorf("failed to decode membership list: %w", err)
+	}
+
+	index := &membershipIndex{
+		byId:   map[string]*dtos.UserPermissionGroupMembershipDTO{},
+		byPair: map[string]*dtos.UserPermissionGroupMembershipDTO{},
+	}
+	for _, memberships := range res {
+		for _, m := range memberships {
+			index.byId[strconv.Itoa(m.MembershipId)] = m
+			index.byPair[membershipPair(strconv.Itoa(m.UserId), strconv.Itoa(m.GroupId))] = m
+		}
+	}
+	return index, nil
+}
+
+// checkNotMember returns an import hint when the user is already in the group.
+// The shared list is enough to say "no" (Metabase rejects a duplicate anyway); a
+// "yes" is confirmed with a fresh list, since this same run may have removed that
+// membership, for example by replacing its group.
+func (r *UserPermissionGroupMembershipRepository) checkNotMember(ctx context.Context, userId string, groupId string) error {
+	pair := membershipPair(userId, groupId)
+	index, err := r.all.Get(ctx, 0, r.list)
+	if err != nil {
+		return err
+	}
+	if index.byPair[pair] == nil {
+		return nil
+	}
+	if index, err = r.list(ctx); err != nil {
+		return err
+	}
+	existing := index.byPair[pair]
+	if existing == nil {
+		return nil
+	}
+	return fmt.Errorf(
+		"user %s is already a member of group %s (membership id %d); Terraform will not adopt it. Import it instead: `terraform import metabase_user_permission_group_membership.<name> %d`",
+		userId, groupId, existing.MembershipId, existing.MembershipId,
+	)
 }
 
 func (r *UserPermissionGroupMembershipRepository) Create(ctx context.Context, userId string, groupId string) (*dtos.UserPermissionGroupMembershipDTO, error) {
 	// A duplicate (user, group) membership 500s; pre-check and return an import hint.
-	if existing, err := r.findByUserAndGroup(ctx, userId, groupId); err != nil {
+	// Creating does not invalidate the shared list: one read serves a whole apply.
+	if err := r.checkNotMember(ctx, userId, groupId); err != nil {
 		return nil, err
-	} else if existing != nil {
-		return nil, fmt.Errorf(
-			"user %s is already a member of group %s (membership id %d); Terraform will not adopt it. Import it instead: `terraform import metabase_user_permission_group_membership.<name> %d`",
-			userId, groupId, existing.MembershipId, existing.MembershipId,
-		)
 	}
 
 	body := map[string]string{"group_id": groupId, "user_id": userId}
 	resp, err := r.client.Post(ctx, "/api/permissions/membership", body)
 	if err != nil {
+		// Added by someone else after the shared list was read: same hint.
+		r.all.Invalidate()
+		if hint := r.checkNotMember(ctx, userId, groupId); hint != nil {
+			return nil, hint
+		}
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -52,57 +117,31 @@ func (r *UserPermissionGroupMembershipRepository) Create(ctx context.Context, us
 	}
 
 	return nil, metabase.NewNotFoundError(fmt.Sprintf("Membership not found for user_id %s and group_id %s", userId, groupId))
-
 }
 
+// Get returns a membership from the shared list, or from a fresh one when it is
+// not there (it may have been created after the list was read).
 func (r *UserPermissionGroupMembershipRepository) Get(ctx context.Context, id string) (*dtos.UserPermissionGroupMembershipDTO, error) {
-	path := "/api/permissions/membership"
-	resp, err := r.client.Get(ctx, path)
+	index, err := r.all.Get(ctx, 0, r.list)
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
-
-	var res map[string][]dtos.UserPermissionGroupMembershipDTO
-
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
-		return nil, fmt.Errorf("failed to decode get response: %w", err)
+	if m, ok := index.byId[id]; ok {
+		return m, nil
 	}
 
-	for _, memberships := range res {
-		for _, m := range memberships {
-			if strconv.Itoa(m.MembershipId) == id {
-				return &m, nil
-			}
-		}
+	r.all.Invalidate()
+	if index, err = r.all.Get(ctx, 0, r.list); err != nil {
+		return nil, err
+	}
+	if m, ok := index.byId[id]; ok {
+		return m, nil
 	}
 	return nil, metabase.NewNotFoundError(fmt.Sprintf("Membership with ID %s not found", id))
 }
 
-// findByUserAndGroup returns the membership linking this user and group, or nil.
-func (r *UserPermissionGroupMembershipRepository) findByUserAndGroup(ctx context.Context, userId string, groupId string) (*dtos.UserPermissionGroupMembershipDTO, error) {
-	resp, err := r.client.Get(ctx, "/api/permissions/membership")
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	var res map[string][]dtos.UserPermissionGroupMembershipDTO
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
-		return nil, fmt.Errorf("failed to decode membership list: %w", err)
-	}
-	for _, memberships := range res {
-		for i := range memberships {
-			m := memberships[i]
-			if strconv.Itoa(m.UserId) == userId && strconv.Itoa(m.GroupId) == groupId {
-				return &m, nil
-			}
-		}
-	}
-	return nil, nil
-}
-
 func (r *UserPermissionGroupMembershipRepository) Delete(ctx context.Context, id string) error {
+	defer r.all.Invalidate()
 	path := fmt.Sprintf("/api/permissions/membership/%s", id)
 	resp, err := r.client.Delete(ctx, path)
 	if err != nil {

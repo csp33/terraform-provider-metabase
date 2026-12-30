@@ -93,7 +93,7 @@ func NewUser() resource.Resource {
 				return
 			}
 
-			getResponse, err := user.repository.Get(ctx, data.Id.ValueString())
+			getResponse, err := user.repository.GetShared(ctx, data.Id.ValueString())
 
 			if err != nil {
 				// Gone out-of-band (404): drop from state instead of erroring.
