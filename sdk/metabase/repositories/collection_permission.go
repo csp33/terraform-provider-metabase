@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -19,12 +20,24 @@ type collectionGraph struct {
 	Groups   map[string]map[string]string `json:"groups"`
 }
 
+// collectionTreeMaxAge bounds how old the shared list of collections may be when
+// expanding a write: a collection created meanwhile in the UI would be missed.
+const collectionTreeMaxAge = 10 * time.Second
+
 type CollectionPermissionRepository struct {
 	client *metabase.MetabaseAPIClient
+	graph  *metabase.Snapshot[*collectionGraph]
+	// revision is the last known revision of the graph: enough to write, without
+	// reading the whole graph again. Metabase rejects a stale one with a 409.
+	revision *metabase.Snapshot[int]
 }
 
 func NewCollectionPermissionRepository(client *metabase.MetabaseAPIClient) *CollectionPermissionRepository {
-	return &CollectionPermissionRepository{client: client}
+	return &CollectionPermissionRepository{
+		client:   client,
+		graph:    metabase.SharedSnapshot[*collectionGraph](client, "collection graph"),
+		revision: metabase.SharedSnapshot[int](client, "collection graph revision"),
+	}
 }
 
 func (r *CollectionPermissionRepository) get(ctx context.Context) (*collectionGraph, error) {
@@ -41,9 +54,10 @@ func (r *CollectionPermissionRepository) get(ctx context.Context) (*collectionGr
 }
 
 // Get returns a group's permission on a collection; found is false when there is
-// no grant ("none" or absent).
+// no grant ("none" or absent). The graph is shared: Metabase computes it whole
+// (seconds on a large instance) and has no endpoint for one edge.
 func (r *CollectionPermissionRepository) Get(ctx context.Context, groupId string, collectionId string) (permission string, found bool, err error) {
-	g, err := r.get(ctx)
+	g, err := r.graph.Get(ctx, 0, r.get)
 	if err != nil {
 		return "", false, err
 	}
@@ -62,25 +76,36 @@ func (r *CollectionPermissionRepository) Set(ctx context.Context, groupId string
 // SetMany applies the same permission to every collection in ONE graph PUT
 // (single revision bump, no half-applied subtree). Used by `propagate`.
 func (r *CollectionPermissionRepository) SetMany(ctx context.Context, groupId string, collectionIds []string, permission string) error {
-	// Serialize in-process: the read-modify-write races on the shared revision id.
-	collectionGraphMu.Lock()
-	defer collectionGraphMu.Unlock()
-
-	edges := map[string]any{}
+	edges := make(map[string]string, len(collectionIds))
 	for _, id := range collectionIds {
 		edges[id] = permission
 	}
+	return r.SetEdges(ctx, groupId, edges)
+}
+
+// SetEdges applies a permission per collection (collection id => "read", "write"
+// or "none") in ONE graph PUT. Edges not listed are left as they are.
+func (r *CollectionPermissionRepository) SetEdges(ctx context.Context, groupId string, edges map[string]string) error {
+	// Serialize in-process: writes race on the shared revision id.
+	collectionGraphMu.Lock()
+	defer collectionGraphMu.Unlock()
+	// Even after an error: the write may have reached Metabase.
+	defer r.graph.Invalidate()
 
 	for attempt := 1; ; attempt++ {
-		g, err := r.get(ctx)
+		revision, err := r.revision.Get(ctx, 0, func(ctx context.Context) (int, error) {
+			g, err := r.get(ctx)
+			if err != nil {
+				return 0, err
+			}
+			return g.Revision, nil
+		})
 		if err != nil {
 			return err
 		}
-		body := map[string]any{
-			"revision": g.Revision,
-			"groups":   map[string]any{groupId: edges},
-		}
-		_, err = r.client.Put(ctx, "/api/collection/graph", body)
+		r.revision.Invalidate() // spent: only a successful write tells the next one
+
+		err = r.put(ctx, revision, groupId, edges)
 		if err == nil {
 			return nil
 		}
@@ -92,6 +117,33 @@ func (r *CollectionPermissionRepository) SetMany(ctx context.Context, groupId st
 	}
 }
 
+// put writes the edges and keeps the new revision for the next write.
+//
+// skip-graph only changes the RESPONSE: the new revision instead of the whole
+// graph, which takes Metabase seconds to compute on a large instance. The
+// revision check stays on (that is `force`, not used here). Versions without the
+// parameter ignore it and answer with the graph, revision included.
+func (r *CollectionPermissionRepository) put(ctx context.Context, revision int, groupId string, edges map[string]string) error {
+	body := map[string]any{
+		"revision": revision,
+		"groups":   map[string]any{groupId: edges},
+	}
+	resp, err := r.client.Put(ctx, "/api/collection/graph?skip-graph=true", body)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	// The write is done. Without a usable revision, the next write reads it again.
+	var res struct {
+		Revision *int `json:"revision"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&res); err == nil && res.Revision != nil {
+		r.revision.Set(*res.Revision)
+	}
+	return nil
+}
+
 // listedCollection is the subset of /api/collection items we need. Id is `any`
 // because the listing includes the virtual root collection with id "root".
 type listedCollection struct {
@@ -101,21 +153,40 @@ type listedCollection struct {
 	Type            string `json:"type"`
 }
 
+// list returns every active (or every archived) collection, shared between resources.
 func (r *CollectionPermissionRepository) list(ctx context.Context, archived bool) ([]listedCollection, error) {
-	path := "/api/collection"
+	return collectionList(r.client, archived).Get(ctx, collectionTreeMaxAge, func(ctx context.Context) ([]listedCollection, error) {
+		path := "/api/collection"
+		if archived {
+			path += "?archived=true"
+		}
+		resp, err := r.client.Get(ctx, path)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+		var cols []listedCollection
+		if err := json.NewDecoder(resp.Body).Decode(&cols); err != nil {
+			return nil, fmt.Errorf("failed to decode collection list: %w", err)
+		}
+		return cols, nil
+	})
+}
+
+func collectionList(client *metabase.MetabaseAPIClient, archived bool) *metabase.Snapshot[[]listedCollection] {
 	if archived {
-		path += "?archived=true"
+		return metabase.SharedSnapshot[[]listedCollection](client, "archived collections")
 	}
-	resp, err := r.client.Get(ctx, path)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	var cols []listedCollection
-	if err := json.NewDecoder(resp.Body).Decode(&cols); err != nil {
-		return nil, fmt.Errorf("failed to decode collection list: %w", err)
-	}
-	return cols, nil
+	return metabase.SharedSnapshot[[]listedCollection](client, "collections")
+}
+
+// invalidateCollections drops what a collection write makes stale: the lists, and
+// the graph with its revision (a new collection copies its parent's permissions).
+func invalidateCollections(client *metabase.MetabaseAPIClient) {
+	collectionList(client, false).Invalidate()
+	collectionList(client, true).Invalidate()
+	metabase.SharedSnapshot[*collectionGraph](client, "collection graph").Invalidate()
+	metabase.SharedSnapshot[int](client, "collection graph revision").Invalidate()
 }
 
 // ListDescendants returns the ids of every collection under collectionId
@@ -134,7 +205,7 @@ func (r *CollectionPermissionRepository) ListDescendants(ctx context.Context, co
 		if err != nil {
 			return nil, err
 		}
-		cols = append(cols, archived...)
+		cols = slices.Concat(cols, archived) // a copy: the lists are shared
 	}
 
 	var out []string

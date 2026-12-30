@@ -9,21 +9,32 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/csp33/terraform-provider-metabase/sdk/metabase"
 	"github.com/csp33/terraform-provider-metabase/sdk/metabase/models/dtos"
 )
 
+// usersPageSize bounds each request for the list of users. Asked for all at once,
+// Metabase fails above 65,535 (one query parameter per user).
+const usersPageSize = 1000
+
 type UserRepository struct {
 	client *metabase.MetabaseAPIClient
+	// all holds every user (active or not) by id.
+	all *metabase.Snapshot[map[string]*dtos.UserDTO]
 }
 
 func NewUserRepository(client *metabase.MetabaseAPIClient) *UserRepository {
-	return &UserRepository{client: client}
+	return &UserRepository{
+		client: client,
+		all:    metabase.SharedSnapshot[map[string]*dtos.UserDTO](client, "users"),
+	}
 }
 
 func (r *UserRepository) Create(ctx context.Context, email string, firstName string, lastName string) (*dtos.UserDTO, error) {
+	defer r.all.Invalidate()
 	body := map[string]string{"email": email, "first_name": firstName, "last_name": lastName}
 
 	resp, err := r.client.Post(ctx, "/api/user", body)
@@ -81,6 +92,52 @@ func (r *UserRepository) FindByEmail(ctx context.Context, email string) (*dtos.U
 	return nil, nil
 }
 
+// GetShared returns the user from ONE listing of all users, shared between
+// resources. A user the listing does not have is asked for by id, so what counts
+// as "not found" is the same as in Get. The same goes for one that changes page
+// between two requests. Like the People page of the UI, the listing makes Metabase
+// create the personal collection of the users that do not have one yet.
+func (r *UserRepository) GetShared(ctx context.Context, id string) (*dtos.UserDTO, error) {
+	users, err := r.all.Get(ctx, 0, func(ctx context.Context) (map[string]*dtos.UserDTO, error) {
+		byId := map[string]*dtos.UserDTO{}
+		for offset := 0; ; offset += usersPageSize {
+			page, err := r.listPage(ctx, offset)
+			if err != nil {
+				return nil, err
+			}
+			for _, u := range page {
+				byId[strconv.Itoa(u.Id)] = u
+			}
+			if len(page) < usersPageSize {
+				return byId, nil
+			}
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	if user, ok := users[id]; ok {
+		return user, nil
+	}
+	return r.Get(ctx, id)
+}
+
+func (r *UserRepository) listPage(ctx context.Context, offset int) ([]*dtos.UserDTO, error) {
+	resp, err := r.client.Get(ctx, fmt.Sprintf("/api/user?status=all&limit=%d&offset=%d", usersPageSize, offset))
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	var list struct {
+		Data []*dtos.UserDTO `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+		return nil, fmt.Errorf("failed to decode user list: %w", err)
+	}
+	return list.Data, nil
+}
+
 func (r *UserRepository) Get(ctx context.Context, id string) (*dtos.UserDTO, error) {
 	path := fmt.Sprintf("/api/user/%s", id)
 	resp, err := r.client.Get(ctx, path)
@@ -127,6 +184,8 @@ func (r *UserRepository) reactivate(ctx context.Context, id string) (bool, error
 }
 
 func (r *UserRepository) Update(ctx context.Context, id string, email *string, firstName *string, lastName *string, isActive *bool) (bool, error) {
+	defer r.all.Invalidate()
+
 	// PUT 404s on a deactivated user, so reactivate before editing and deactivate after.
 	if isActive != nil && *isActive {
 		if _, err := r.reactivate(ctx, id); err != nil {

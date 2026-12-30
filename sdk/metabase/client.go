@@ -10,12 +10,16 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 )
 
 type MetabaseAPIClient struct {
 	Host   string
 	APIKey string
 	Client *http.Client
+
+	// Bulk reads shared by every resource, by name (see SharedSnapshot).
+	snapshots sync.Map
 }
 
 func NewMetabaseAPIClient(host, apiKey string) *MetabaseAPIClient {
