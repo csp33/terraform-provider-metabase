@@ -22,3 +22,16 @@ resource "metabase_collection_permission" "internal_viewers" {
   permission    = "read"
   propagate     = true
 }
+
+# Read access to a collection and its whole subtree, except for two parts of it.
+resource "metabase_collection_permission" "support" {
+  group_id      = metabase_permission_group.support.id
+  collection_id = "15"
+  permission    = "read"
+  propagate     = true
+  overrides = {
+    "120" = "none"  # no access to 120 nor to anything below it...
+    "131" = "read"  # ...except 131, which is inside 120
+    "140" = "write" # and write access to 140 and what it holds
+  }
+}

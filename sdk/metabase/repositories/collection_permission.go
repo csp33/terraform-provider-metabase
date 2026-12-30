@@ -86,6 +86,14 @@ func (r *CollectionPermissionRepository) SetMany(ctx context.Context, groupId st
 // SetEdges applies a permission per collection (collection id => "read", "write"
 // or "none") in ONE graph PUT. Edges not listed are left as they are.
 func (r *CollectionPermissionRepository) SetEdges(ctx context.Context, groupId string, edges map[string]string) error {
+	return r.SetEdgesOf(ctx, groupId, func() (map[string]string, error) { return edges, nil })
+}
+
+// SetEdgesOf is SetEdges for edges that depend on the collection tree. They are
+// worked out after knowing the revision they are written on, and again if Metabase
+// rejects it: creating a collection makes a new revision, so one created meanwhile
+// (e.g. in the UI) is never missing from the write.
+func (r *CollectionPermissionRepository) SetEdgesOf(ctx context.Context, groupId string, edgesOf func() (map[string]string, error)) error {
 	// Serialize in-process: writes race on the shared revision id.
 	collectionGraphMu.Lock()
 	defer collectionGraphMu.Unlock()
@@ -98,8 +106,15 @@ func (r *CollectionPermissionRepository) SetEdges(ctx context.Context, groupId s
 			if err != nil {
 				return 0, err
 			}
+			// Lists read before this revision may miss a collection it has.
+			collectionList(r.client, false).Invalidate()
+			collectionList(r.client, true).Invalidate()
 			return g.Revision, nil
 		})
+		if err != nil {
+			return err
+		}
+		edges, err := edgesOf()
 		if err != nil {
 			return err
 		}
@@ -151,6 +166,7 @@ type listedCollection struct {
 	Location        string `json:"location"`
 	PersonalOwnerId *int   `json:"personal_owner_id"`
 	Type            string `json:"type"`
+	Archived        bool   `json:"archived"`
 }
 
 // list returns every active (or every archived) collection, shared between resources.
@@ -189,48 +205,96 @@ func invalidateCollections(client *metabase.MetabaseAPIClient) {
 	metabase.SharedSnapshot[int](client, "collection graph revision").Invalidate()
 }
 
-// ListDescendants returns the ids of every collection under collectionId
-// (any depth), excluding personal collections and the virtual root. For
-// collectionId "root" that is every non-personal collection. Archived
-// descendants are included only when includeArchived is true: grants must not
-// touch the Trash (restore recovers a collection's own permissions), but a
-// revoke (Delete with propagate) must reach it so no access survives there.
-func (r *CollectionPermissionRepository) ListDescendants(ctx context.Context, collectionId string, includeArchived bool) ([]string, error) {
-	cols, err := r.list(ctx, false)
+// Descendant is a collection below another one, at any depth.
+type Descendant struct {
+	Id string
+	// Ancestors are its parents up to the root, outermost first.
+	Ancestors []string
+	Archived  bool
+}
+
+// Descendants returns every collection under collectionId (any depth), excluding
+// personal collections (and what they hold), the Trash and the virtual root. For
+// collectionId "root" that is every non-personal collection. Archived descendants
+// are included only when includeArchived is true: grants must not touch the Trash
+// (restore recovers a collection's own permissions), but a revoke (Delete with
+// propagate) must reach it so no access survives there.
+func (r *CollectionPermissionRepository) Descendants(ctx context.Context, collectionId string, includeArchived bool) ([]Descendant, error) {
+	active, err := r.list(ctx, false)
 	if err != nil {
 		return nil, err
 	}
+	var trashed []listedCollection
 	if includeArchived {
-		archived, err := r.list(ctx, true)
-		if err != nil {
+		if trashed, err = r.list(ctx, true); err != nil {
 			return nil, err
 		}
-		cols = slices.Concat(cols, archived) // a copy: the lists are shared
 	}
 
-	var out []string
-	for _, c := range cols {
-		id, ok := c.Id.(float64) // skips the virtual root ("root")
-		if !ok || c.PersonalOwnerId != nil {
+	personal := map[string]bool{}
+	for _, c := range slices.Concat(active, trashed) {
+		if id, ok := c.Id.(float64); ok && c.PersonalOwnerId != nil {
+			personal[strconv.Itoa(int(id))] = true
+		}
+	}
+
+	var out []Descendant
+	for _, archived := range []bool{false, true} {
+		cols := active
+		if archived {
+			cols = trashed
+		}
+		for _, c := range cols {
+			id, ok := c.Id.(float64) // skips the virtual root ("root")
+			if !ok || c.PersonalOwnerId != nil {
+				continue
+			}
+			// Some 0.50 versions list the archived ones among the active ones.
+			if c.Archived && !archived {
+				continue
+			}
+			// The archived listing includes the Trash collection itself, whose
+			// permissions Metabase refuses to edit (500).
+			if c.Type == "trash" {
+				continue
+			}
+			// location is the ancestor chain, e.g. "/10/24/": descendant iff one
+			// of its segments is collectionId. Everything hangs from the root.
+			ancestors := strings.FieldsFunc(c.Location, func(r rune) bool { return r == '/' })
+			if collectionId != "root" && !slices.Contains(ancestors, collectionId) {
+				continue
+			}
+			if slices.ContainsFunc(ancestors, func(a string) bool { return personal[a] }) {
+				continue
+			}
+			out = append(out, Descendant{Id: strconv.Itoa(int(id)), Ancestors: ancestors, Archived: archived})
+		}
+	}
+	return out, nil
+}
+
+// PropagatedEdges returns the permission of every ACTIVE descendant when
+// permission is propagated with overrides (collection id => permission): each
+// one gets that of the nearest collection above it, itself included, that has an
+// override, or else the propagated one. Archived descendants are left out: a
+// restored collection recovers its own permissions.
+func PropagatedEdges(descendants []Descendant, permission string, overrides map[string]string) map[string]string {
+	edges := make(map[string]string, len(descendants))
+	for _, d := range descendants {
+		if d.Archived {
 			continue
 		}
-		// The archived listing includes the Trash collection itself, whose
-		// permissions Metabase refuses to edit (500).
-		if c.Type == "trash" {
+		edges[d.Id] = permission
+		if own, ok := overrides[d.Id]; ok {
+			edges[d.Id] = own
 			continue
 		}
-		if collectionId == "root" { // everything hangs from the root
-			out = append(out, strconv.Itoa(int(id)))
-			continue
-		}
-		// location is the ancestor chain, e.g. "/10/24/": descendant iff one
-		// of its segments is collectionId.
-		for _, seg := range strings.Split(strings.Trim(c.Location, "/"), "/") {
-			if seg == collectionId {
-				out = append(out, strconv.Itoa(int(id)))
+		for _, ancestor := range slices.Backward(d.Ancestors) {
+			if inherited, ok := overrides[ancestor]; ok {
+				edges[d.Id] = inherited
 				break
 			}
 		}
 	}
-	return out, nil
+	return edges
 }

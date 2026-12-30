@@ -13,4 +13,5 @@ type CollectionPermissionTerraformModel struct {
 	CollectionId types.String `tfsdk:"collection_id"`
 	Permission   types.String `tfsdk:"permission"`
 	Propagate    types.Bool   `tfsdk:"propagate"`
+	Overrides    types.Map    `tfsdk:"overrides"`
 }
