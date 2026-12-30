@@ -8,12 +8,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/csp33/terraform-provider-metabase/sdk/metabase"
 )
@@ -108,12 +111,15 @@ func (f *fakeMetabase) serve(w http.ResponseWriter, req *http.Request) {
 		answer(c)
 	case op == "GET /api/user":
 		data := []any{}
-		for id, u := range f.users {
+		for _, id := range slices.Sorted(maps.Keys(f.users)) {
 			if !f.hiddenUsers[id] {
-				data = append(data, u)
+				data = append(data, f.users[id])
 			}
 		}
-		answer(map[string]any{"data": data})
+		limit, _ := strconv.Atoi(req.URL.Query().Get("limit"))
+		offset, _ := strconv.Atoi(req.URL.Query().Get("offset"))
+		data = data[min(offset, len(data)):]
+		answer(map[string]any{"data": data[:min(limit, len(data))]})
 	case strings.HasPrefix(op, "GET /api/user/"):
 		if u, ok := f.users[id]; ok {
 			answer(u)
@@ -185,7 +191,7 @@ const (
 	putGraph = "PUT /api/collection/graph?skip-graph=true"
 	getTree  = "GET /api/collection"
 	getTrash = "GET /api/collection?archived=true"
-	getUsers = "GET /api/user?status=all"
+	getUsers = "GET /api/user?status=all&limit=1000&offset=0"
 	getMembs = "GET /api/permissions/membership"
 	addMemb  = "POST /api/permissions/membership"
 )
@@ -220,6 +226,9 @@ func TestCollectionPermission_writesReuseTheRevision(t *testing.T) {
 			f, client := newFakeMetabase(t)
 			f.oldVersion = oldVersion
 			repo := NewCollectionPermissionRepository(client)
+			if _, _, err := repo.Get(ctx, "5", "4"); err != nil { // the graph the writes make stale
+				t.Fatal(err)
+			}
 
 			for i := range 10 {
 				if err := repo.Set(ctx, "5", strconv.Itoa(i), "read"); err != nil {
@@ -233,7 +242,7 @@ func TestCollectionPermission_writesReuseTheRevision(t *testing.T) {
 			if err := repo.SetEdges(ctx, "5", map[string]string{"3": "none", "4": "write"}); err != nil {
 				t.Fatal(err)
 			}
-			f.expectCalls(t, map[string]int{getGraph: 1, putGraph: 12})
+			f.expectCalls(t, map[string]int{getGraph: 2, putGraph: 12})
 
 			// A read after a write sees it.
 			if p, _, err := repo.Get(ctx, "5", "4"); err != nil || p != "write" {
@@ -362,6 +371,27 @@ func TestUser_sharedList(t *testing.T) {
 	}
 }
 
+func TestUser_sharedListInPages(t *testing.T) {
+	ctx := context.Background()
+	for _, users := range []int{usersPageSize, 2*usersPageSize + 1} {
+		f, client := newFakeMetabase(t)
+		for id := 1; id <= users; id++ {
+			f.users[id] = map[string]any{"id": id}
+		}
+		repo := NewUserRepository(client)
+		for _, id := range []int{1, usersPageSize, users} {
+			if u, err := repo.GetShared(ctx, strconv.Itoa(id)); err != nil || u.Id != id {
+				t.Errorf("user %d of %d: got (%+v, %v)", id, users, u, err)
+			}
+		}
+		want := map[string]int{}
+		for offset := 0; offset <= users; offset += usersPageSize {
+			want[fmt.Sprintf("GET /api/user?status=all&limit=%d&offset=%d", usersPageSize, offset)] = 1
+		}
+		f.expectCalls(t, want)
+	}
+}
+
 func TestPermissionGroup_sharedList(t *testing.T) {
 	ctx := context.Background()
 	f, client := newFakeMetabase(t)
@@ -402,6 +432,51 @@ func TestMembership_oneListPerRun(t *testing.T) {
 	var notFound *metabase.NotFoundError
 	if _, err := repo.Get(ctx, "999"); !errors.As(err, &notFound) {
 		t.Errorf("got %v, want a not found error", err)
+	}
+}
+
+func TestMembership_createErrors(t *testing.T) {
+	f, client := newFakeMetabase(t)
+	posted := false
+	f.fail = func(op string) int {
+		switch op {
+		case "POST /api/permissions/membership":
+			posted = true
+			return 400
+		case "GET /api/permissions/membership":
+			if posted {
+				return 502
+			}
+		}
+		return 0
+	}
+	// The reason is the first error, not that of looking for one.
+	var badRequest *metabase.BadRequestError
+	if _, err := NewUserPermissionGroupMembershipRepository(client).Create(context.Background(), "10", "5"); !errors.As(err, &badRequest) {
+		t.Errorf("got %v, want the error of the write", err)
+	}
+}
+
+func TestMembership_missingOnesShareTheList(t *testing.T) {
+	f, client := newFakeMetabase(t)
+	f.fail = func(op string) int { time.Sleep(20 * time.Millisecond); return 0 }
+	repo := NewUserPermissionGroupMembershipRepository(client)
+	var wg sync.WaitGroup
+	for id := range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var notFound *metabase.NotFoundError
+			if _, err := repo.Get(context.Background(), strconv.Itoa(id)); !errors.As(err, &notFound) {
+				t.Errorf("got %v, want a not found error", err)
+			}
+		}()
+	}
+	wg.Wait()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if n := f.calls[getMembs]; n > 3 { // the shared one, and one or two for those it does not have
+		t.Errorf("expected at most 3 lists, got %d", n)
 	}
 }
 

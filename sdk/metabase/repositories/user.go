@@ -16,6 +16,10 @@ import (
 	"github.com/csp33/terraform-provider-metabase/sdk/metabase/models/dtos"
 )
 
+// usersPageSize bounds each request for the list of users. Asked for all at once,
+// Metabase fails above 65,535 (one query parameter per user).
+const usersPageSize = 1000
+
 type UserRepository struct {
 	client *metabase.MetabaseAPIClient
 	// all holds every user (active or not) by id.
@@ -90,26 +94,24 @@ func (r *UserRepository) FindByEmail(ctx context.Context, email string) (*dtos.U
 
 // GetShared returns the user from ONE listing of all users, shared between
 // resources. A user the listing does not have is asked for by id, so what counts
-// as "not found" is the same as in Get.
+// as "not found" is the same as in Get. The same goes for one that changes page
+// between two requests. Like the People page of the UI, the listing makes Metabase
+// create the personal collection of the users that do not have one yet.
 func (r *UserRepository) GetShared(ctx context.Context, id string) (*dtos.UserDTO, error) {
 	users, err := r.all.Get(ctx, 0, func(ctx context.Context) (map[string]*dtos.UserDTO, error) {
-		resp, err := r.client.Get(ctx, "/api/user?status=all")
-		if err != nil {
-			return nil, err
+		byId := map[string]*dtos.UserDTO{}
+		for offset := 0; ; offset += usersPageSize {
+			page, err := r.listPage(ctx, offset)
+			if err != nil {
+				return nil, err
+			}
+			for _, u := range page {
+				byId[strconv.Itoa(u.Id)] = u
+			}
+			if len(page) < usersPageSize {
+				return byId, nil
+			}
 		}
-		defer resp.Body.Close()
-
-		var list struct {
-			Data []*dtos.UserDTO `json:"data"`
-		}
-		if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
-			return nil, fmt.Errorf("failed to decode user list: %w", err)
-		}
-		byId := make(map[string]*dtos.UserDTO, len(list.Data))
-		for _, u := range list.Data {
-			byId[strconv.Itoa(u.Id)] = u
-		}
-		return byId, nil
 	})
 	if err != nil {
 		return nil, err
@@ -118,6 +120,22 @@ func (r *UserRepository) GetShared(ctx context.Context, id string) (*dtos.UserDT
 		return user, nil
 	}
 	return r.Get(ctx, id)
+}
+
+func (r *UserRepository) listPage(ctx context.Context, offset int) ([]*dtos.UserDTO, error) {
+	resp, err := r.client.Get(ctx, fmt.Sprintf("/api/user?status=all&limit=%d&offset=%d", usersPageSize, offset))
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	var list struct {
+		Data []*dtos.UserDTO `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+		return nil, fmt.Errorf("failed to decode user list: %w", err)
+	}
+	return list.Data, nil
 }
 
 func (r *UserRepository) Get(ctx context.Context, id string) (*dtos.UserDTO, error) {

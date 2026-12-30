@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/csp33/terraform-provider-metabase/sdk/metabase"
 	"github.com/csp33/terraform-provider-metabase/sdk/metabase/models/dtos"
@@ -60,37 +61,39 @@ func (r *UserPermissionGroupMembershipRepository) list(ctx context.Context) (*me
 	return index, nil
 }
 
-// checkNotMember returns an import hint when the user is already in the group.
-// The shared list is enough to say "no" (Metabase rejects a duplicate anyway); a
-// "yes" is confirmed with a fresh list, since this same run may have removed that
-// membership, for example by replacing its group.
-func (r *UserPermissionGroupMembershipRepository) checkNotMember(ctx context.Context, userId string, groupId string) error {
+// find returns the membership of a user in a group, or nil. The shared list is
+// enough to say "no" (Metabase rejects a duplicate anyway); a "yes" is confirmed with
+// a fresh list, since this same run may have removed that membership, for example by
+// replacing its group.
+func (r *UserPermissionGroupMembershipRepository) find(ctx context.Context, userId string, groupId string) (*dtos.UserPermissionGroupMembershipDTO, error) {
 	pair := membershipPair(userId, groupId)
 	index, err := r.all.Get(ctx, 0, r.list)
-	if err != nil {
-		return err
-	}
-	if index.byPair[pair] == nil {
-		return nil
+	if err != nil || index.byPair[pair] == nil {
+		return nil, err
 	}
 	if index, err = r.list(ctx); err != nil {
-		return err
+		return nil, err
 	}
-	existing := index.byPair[pair]
-	if existing == nil {
-		return nil
-	}
+	return index.byPair[pair], nil
+}
+
+// alreadyMemberError is an import hint.
+func alreadyMemberError(m *dtos.UserPermissionGroupMembershipDTO) error {
 	return fmt.Errorf(
-		"user %s is already a member of group %s (membership id %d); Terraform will not adopt it. Import it instead: `terraform import metabase_user_permission_group_membership.<name> %d`",
-		userId, groupId, existing.MembershipId, existing.MembershipId,
+		"user %d is already a member of group %d (membership id %d); Terraform will not adopt it. Import it instead: `terraform import metabase_user_permission_group_membership.<name> %d`",
+		m.UserId, m.GroupId, m.MembershipId, m.MembershipId,
 	)
 }
 
 func (r *UserPermissionGroupMembershipRepository) Create(ctx context.Context, userId string, groupId string) (*dtos.UserPermissionGroupMembershipDTO, error) {
 	// A duplicate (user, group) membership 500s; pre-check and return an import hint.
 	// Creating does not invalidate the shared list: one read serves a whole apply.
-	if err := r.checkNotMember(ctx, userId, groupId); err != nil {
+	existing, err := r.find(ctx, userId, groupId)
+	if err != nil {
 		return nil, err
+	}
+	if existing != nil {
+		return nil, alreadyMemberError(existing)
 	}
 
 	body := map[string]string{"group_id": groupId, "user_id": userId}
@@ -98,8 +101,8 @@ func (r *UserPermissionGroupMembershipRepository) Create(ctx context.Context, us
 	if err != nil {
 		// Added by someone else after the shared list was read: same hint.
 		r.all.Invalidate()
-		if hint := r.checkNotMember(ctx, userId, groupId); hint != nil {
-			return nil, hint
+		if existing, findErr := r.find(ctx, userId, groupId); findErr == nil && existing != nil {
+			return nil, alreadyMemberError(existing)
 		}
 		return nil, err
 	}
@@ -122,6 +125,7 @@ func (r *UserPermissionGroupMembershipRepository) Create(ctx context.Context, us
 // Get returns a membership from the shared list, or from a fresh one when it is
 // not there (it may have been created after the list was read).
 func (r *UserPermissionGroupMembershipRepository) Get(ctx context.Context, id string) (*dtos.UserPermissionGroupMembershipDTO, error) {
+	asked := time.Now()
 	index, err := r.all.Get(ctx, 0, r.list)
 	if err != nil {
 		return nil, err
@@ -130,8 +134,9 @@ func (r *UserPermissionGroupMembershipRepository) Get(ctx context.Context, id st
 		return m, nil
 	}
 
-	r.all.Invalidate()
-	if index, err = r.all.Get(ctx, 0, r.list); err != nil {
+	// Only one read since this call will do. Those missing at the same time (e.g.
+	// their group was deleted) share it.
+	if index, err = r.all.Get(ctx, time.Since(asked)+1, r.list); err != nil {
 		return nil, err
 	}
 	if m, ok := index.byId[id]; ok {

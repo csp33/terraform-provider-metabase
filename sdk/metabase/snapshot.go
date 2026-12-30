@@ -17,43 +17,42 @@ import (
 // starts a new one for each plan and each apply, so nothing outlives a command.
 // Whoever writes through the API must Invalidate the snapshots it makes stale.
 type Snapshot[T any] struct {
-	mu      sync.Mutex
-	valid   bool
-	readAt  time.Time
-	content T
+	mu        sync.Mutex
+	valid     bool
+	readAt    time.Time // when its fetch started: the content is at least this recent
+	fetchedAt time.Time // when it ended
+	content   T
 
 	err      error
 	failedAt time.Time
 }
 
-// snapshotErrorMaxAge is long enough for the callers that were waiting for a
-// failed fetch to get its error, instead of repeating it one after another.
-const snapshotErrorMaxAge = time.Second
-
 // Get returns the shared content, fetching it if there is none yet or if it is
 // older than maxAge (0 = any age). Concurrent callers wait for a single fetch.
-// Those waiting for a fetch that fails get its error; later callers try again.
+// Those waiting for it get its result, whatever its age, or its error; later
+// callers try again.
 // The content is shared, so callers must not modify it.
 func (s *Snapshot[T]) Get(ctx context.Context, maxAge time.Duration, fetch func(context.Context) (T, error)) (T, error) {
+	asked := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.valid && (maxAge == 0 || time.Since(s.readAt) < maxAge) {
+	if s.valid && (maxAge == 0 || time.Since(s.readAt) < maxAge || s.fetchedAt.After(asked)) {
 		return s.content, nil
 	}
-	if s.err != nil && time.Since(s.failedAt) < snapshotErrorMaxAge {
+	if s.err != nil && s.failedAt.After(asked) {
 		var zero T
 		return zero, s.err
 	}
 
-	readAt := time.Now() // before the request: the content is at least this recent
+	readAt := time.Now()
 	content, err := fetch(ctx)
 	if err != nil {
 		var zero T
 		s.err, s.failedAt = err, time.Now()
 		return zero, err
 	}
-	s.content, s.readAt, s.valid, s.err = content, readAt, true, nil
+	s.content, s.readAt, s.fetchedAt, s.valid, s.err = content, readAt, time.Now(), true, nil
 	return content, nil
 }
 
@@ -62,7 +61,8 @@ func (s *Snapshot[T]) Set(content T) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.content, s.readAt, s.valid, s.err = content, time.Now(), true, nil
+	now := time.Now()
+	s.content, s.readAt, s.fetchedAt, s.valid, s.err = content, now, now, true, nil
 }
 
 // Invalidate makes the next Get fetch again. It waits for a fetch in progress,

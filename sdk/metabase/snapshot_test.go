@@ -92,9 +92,33 @@ func TestSnapshot_errorsAreNotKept(t *testing.T) {
 	if _, err := s.Get(ctx, 0, func(context.Context) (int, error) { return 7, boom }); !errors.Is(err, boom) {
 		t.Fatalf("got %v, want boom", err)
 	}
-	s.failedAt = s.failedAt.Add(-snapshotErrorMaxAge)
 	if got, err := s.Get(ctx, 0, func(context.Context) (int, error) { return 8, nil }); err != nil || got != 8 {
 		t.Errorf("got (%d, %v), want 8", got, err)
+	}
+}
+
+// A read slower than maxAge must not be repeated by each of those waiting for it.
+func TestSnapshot_waitersShareASlowRead(t *testing.T) {
+	s := &Snapshot[int]{}
+	var fetches atomic.Int32
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := s.Get(context.Background(), time.Millisecond, func(context.Context) (int, error) {
+				fetches.Add(1)
+				time.Sleep(50 * time.Millisecond)
+				return 1, nil
+			})
+			if err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if n := fetches.Load(); n != 1 {
+		t.Errorf("expected 1 fetch, got %d", n)
 	}
 }
 
