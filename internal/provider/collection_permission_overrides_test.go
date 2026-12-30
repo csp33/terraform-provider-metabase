@@ -78,6 +78,34 @@ var overridesTree = []struct{ name, parent string }{
 	{"top", ""}, {"a", "top"}, {"a1", "a"}, {"b", "top"}, {"b1", "b"}, {"b2", "b"}, {"b3", "b2"},
 }
 
+func TestUnnamedChanges(t *testing.T) {
+	tree := []repositories.Descendant{
+		{Id: "2", Ancestors: []string{"1"}},
+		{Id: "3", Ancestors: []string{"1", "2"}},
+		{Id: "4", Ancestors: []string{"1"}},
+		{Id: "5", Ancestors: []string{"1", "4"}},
+		{Id: "6", Ancestors: []string{"1"}, Archived: true},
+	}
+	propagated := func(permission string, overrides map[string]string) map[string]string {
+		return repositories.PropagatedEdges(tree, permission, overrides)
+	}
+	read := propagated("read", nil)
+	for name, tc := range map[string]struct {
+		live, given, planned, overrides map[string]string
+		want                            string
+	}{
+		"as given":                     {live: read, given: read, planned: propagated("write", nil), want: "[]"},
+		"moved in with a sub-folder":   {live: map[string]string{"2": "none", "3": "none", "4": "read", "5": "read"}, given: read, planned: read, want: "[2 (none -> read)]"},
+		"already as planned":           {live: map[string]string{"2": "write", "3": "write", "4": "read", "5": "read"}, given: read, planned: propagated("write", nil), want: "[]"},
+		"another change below":         {live: map[string]string{"2": "none", "3": "write", "4": "read", "5": "read"}, given: read, planned: read, want: "[2 (none -> read) 3 (write -> read)]"},
+		"named, but not what it holds": {live: map[string]string{"2": "read", "3": "read", "4": "write", "5": "write"}, given: read, planned: propagated("read", map[string]string{"4": "none"}), overrides: map[string]string{"4": "none"}, want: "[5 (write -> none)]"},
+	} {
+		if got := fmt.Sprint(unnamedChanges(tree, tc.live, tc.given, tc.planned, tc.overrides)); got != tc.want {
+			t.Errorf("%s: got %s, want %s", name, got, tc.want)
+		}
+	}
+}
+
 func testAccOverridesTreeConfig(suffix int) string {
 	var b strings.Builder
 	b.WriteString(testAccProviderConfig())
@@ -212,14 +240,14 @@ func TestAccCollectionPermissionOverrides(t *testing.T) {
 						t.Fatal(err)
 					}
 				},
-				Config: testAccOverridesArchivedConfig(suffix, "write"),
+				Config: testAccOverridesArchivedConfig(suffix, "write", `(metabase_collection.b.id) = "none"`),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(res, plancheck.ResourceActionNoop),
 				}},
 				Check: resource.TestCheckResourceAttr(res, "overrides.%", "1"),
 			},
 			{
-				Config: testAccOverridesArchivedConfig(suffix, "read"),
+				Config: testAccOverridesArchivedConfig(suffix, "read", `(metabase_collection.b.id) = "none"`),
 				Check:  testAccCheckEdge("metabase_collection.a1", "read"),
 			},
 			{
@@ -240,8 +268,8 @@ func TestAccCollectionPermissionOverrides(t *testing.T) {
 }
 
 // testAccOverridesArchivedConfig is the same tree with b (and so b1, b2, b3) in the Trash.
-func testAccOverridesArchivedConfig(suffix int, permission string) string {
-	config := testAccOverridesConfig(suffix, permission, `(metabase_collection.b.id) = "none"`)
+func testAccOverridesArchivedConfig(suffix int, permission string, overrides string) string {
+	config := testAccOverridesConfig(suffix, permission, overrides)
 	for _, name := range []string{"b", "b1", "b2", "b3"} {
 		header := fmt.Sprintf("resource \"metabase_collection\" %q {\n", name)
 		config = strings.Replace(config, header, header+"  archived = true\n", 1)
@@ -288,10 +316,10 @@ func TestAccCollectionPermissionOverrides_movedAway(t *testing.T) {
 	suffix := rand.Int()
 	config := func(permission string) string {
 		// parent_id is ignored: the folder is moved by hand.
-		c := testAccOverridesConfig(suffix, permission, `(metabase_collection.b.id) = "none"`)
+		c := testAccOverridesConfig(suffix, permission, `(metabase_collection.b.id) = "write"`)
 		return strings.Replace(c, "resource \"metabase_collection\" \"b\" {\n", "resource \"metabase_collection\" \"b\" {\n  lifecycle {\n    ignore_changes = [parent_id]\n  }\n", 1)
 	}
-	var bId string
+	var groupId, bId string
 
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testAccPreCheck(t) },
@@ -301,6 +329,7 @@ func TestAccCollectionPermissionOverrides_movedAway(t *testing.T) {
 				Config: config("read"),
 				Check: func(s *terraform.State) error {
 					bId = s.RootModule().Resources["metabase_collection.b"].Primary.ID
+					groupId = s.RootModule().Resources["metabase_permission_group.test"].Primary.ID
 					return nil
 				},
 			},
@@ -314,8 +343,55 @@ func TestAccCollectionPermissionOverrides_movedAway(t *testing.T) {
 				Config:   config("read"),
 				PlanOnly: true,
 			},
+			{
+				// Not this resource's any more: another permission there is not drift.
+				PreConfig: func() {
+					repo := repositories.NewCollectionPermissionRepository(newTestMetabaseClient())
+					if err := repo.Set(context.Background(), groupId, bId, "read"); err != nil {
+						t.Fatal(err)
+					}
+				},
+				Config:   config("read"),
+				PlanOnly: true,
+			},
 			{Config: config("write"), ExpectError: regexp.MustCompile(`not a sub-collection`)},
 			{Config: config("read"), PlanOnly: true}, // the failed plan wrote nothing
+		},
+	})
+}
+
+// An archived override with access: the graph hides it, which must not look like drift.
+func TestAccCollectionPermissionOverrides_archivedWithAccess(t *testing.T) {
+	suffix := rand.Int()
+	const override = `(metabase_collection.b.id) = "write"`
+	var bId string
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: testAccOverridesConfig(suffix, "read", override),
+				Check: func(s *terraform.State) error {
+					bId = s.RootModule().Resources["metabase_collection.b"].Primary.ID
+					return nil
+				},
+			},
+			{
+				PreConfig: func() {
+					if err := repositories.NewCollectionRepository(newTestMetabaseClient()).Archive(context.Background(), bId); err != nil {
+						t.Fatal(err)
+					}
+				},
+				Config: testAccOverridesArchivedConfig(suffix, "read", override),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction("metabase_collection_permission.test", plancheck.ResourceActionNoop),
+				}},
+			},
+			{
+				Config: testAccOverridesConfig(suffix, "read", override), // restored
+				Check:  testAccCheckTree("read", "read", "read", "write", "write", "write", "write"),
+			},
 		},
 	})
 }

@@ -45,10 +45,10 @@ import (
 //     never creates collections — the operator either recreates the collection
 //     (metabase_collection can manage them) or removes the grant.
 //   - collection_id "root" (the virtual "Our Analytics" root): propagation
-//     expands to EVERY non-personal collection, and Metabase copies root's
-//     permissions to any collection created at any level afterwards — the
-//     natural shape for groups that see/curate everything. Root cannot be
-//     archived or deleted, so the existence/archived checks are skipped.
+//     expands to EVERY non-personal collection, and any collection created
+//     afterwards copies the permissions of its parent — the natural shape for
+//     groups that see/curate everything. Root cannot be archived or deleted, so
+//     the existence/archived checks are skipped.
 //
 // Overrides (only with propagate=true) are the parts of the subtree with another
 // permission. Everything is written in the same graph PUT, so no existing folder
@@ -60,6 +60,8 @@ import (
 //     made by hand on one of those folders is drift.
 //   - an override must be a sub-collection of collection_id. Checked at plan
 //     time, only for resources that change, and again before writing.
+//   - an update warns at plan time about the folders it changes although the
+//     configuration does not name them (moved in, restored, changed by hand).
 //   - an archived override is skipped, with a warning, like any other archived
 //     sub-collection.
 func NewCollectionPermission() resource.Resource {
@@ -75,11 +77,11 @@ func NewCollectionPermission() resource.Resource {
 		GetSchema: func(ctx context.Context) schema.Schema {
 			return schema.Schema{
 				MarkdownDescription: "Permission of one permission group on one collection (an edge of the Metabase collection graph). Removing the resource revokes access (sets it to \"none\").\n\n" +
-					"With `propagate = true` the permission is also applied to every descendant sub-collection in a single graph update, like the UI's \"Also change sub-collections\" toggle (Metabase does not compute inheritance — a sub-collection only copies its parent's permissions when it is created). Only this edge is tracked in state: descendants are a side effect, so they never drift, and collections moved in or out of the subtree later are not re-reconciled (re-trigger with `terraform apply -replace=...`).\n\n" +
-					"`overrides` are the parts of that subtree with another permission, for example a private folder inside a shared one. Each folder gets the permission of the nearest override above it (itself included), or else `permission`. The collections named in `overrides` are tracked in state, unlike the rest of the subtree: a permission changed by hand on a collection below one of them is not detected. In a module, use `null` and not `{}` as the default: going from none to `{}` is an update, which writes the whole subtree again.\n\n" +
-					"Never use two of these resources for the same group on a collection and on another one below it: they would overwrite each other. To turn the lower one into an override, or to drop it because the upper one now covers it, remove it from the state without destroying it (a `removed` block with `destroy = false`): destroying it could revoke what the upper one has just granted.\n\n" +
+					"With `propagate = true` the permission is also applied to every descendant sub-collection in a single graph update, like the UI's \"Also change sub-collections\" toggle (Metabase does not compute inheritance — a sub-collection only copies its parent's permissions when it is created). Only this edge is tracked in state: descendants are a side effect, so they never drift, and collections moved in or out of the subtree later are not re-reconciled: a moved collection keeps its own permissions until the next update of this resource, which writes the whole subtree again. The plan of that update warns about the sub-collections that change although the configuration does not name them.\n\n" +
+					"`overrides` are the parts of that subtree with another permission, for example a private folder inside a shared one. Each folder gets the permission of the nearest override above it (itself included), or else `permission`. The collections named in `overrides` are tracked in state, unlike the rest of the subtree: a permission changed by hand on a collection below one of them is not detected. A collection moved into a `\"none\"` override also keeps its permissions until the next update: if a `metabase_collection` is moved in the same apply, add it to `depends_on`, so that it is moved first. Removing an override gives the collection back the permission above it, unless it is no longer inside `collection_id` or it is archived: then its access stays as it is, and has to be revoked in Metabase or managed with its own resource. In a module, use `null` and not `{}` as the default: going from none to `{}` is an update, which writes the whole subtree again.\n\n" +
+					"Never use two of these resources for the same group on a collection and on another one below it: they would overwrite each other. To turn the lower one into an override, or to drop it because the upper one now covers it, remove it from the state without destroying it (a `removed` block with `destroy = false`, or `terraform state rm`): destroying it could revoke what the upper one has just granted.\n\n" +
 					"Edge cases: personal collections are never touched. Archived (trashed) collections are skipped on create/update — restoring one recovers its own permissions untouched — and included on delete, so no access survives in the Trash; if the target collection itself is archived the resource freezes (clean plan) and creating onto it fails explicitly. If the collection was permanently deleted (Trash emptied), recreate it (e.g. with `metabase_collection`) or remove the grant.\n\n" +
-					"A grant on `collection_id = \"root\"` (the virtual \"Our Analytics\" collection) with `propagate = true` expands to EVERY non-personal collection, and Metabase copies root's permissions to collections created at any level afterwards — the natural shape for groups that must see or curate everything. Note that write access on root is also what allows creating new top-level collections.",
+					"A grant on `collection_id = \"root\"` (the virtual \"Our Analytics\" collection) with `propagate = true` expands to EVERY non-personal collection, and a collection created afterwards copies the permissions of its parent (root for a top-level one) — the natural shape for groups that must see or curate everything. Note that write access on root is also what allows creating new top-level collections.",
 				Attributes: map[string]schema.Attribute{
 					"id": schema.StringAttribute{
 						Computed:            true,
@@ -102,7 +104,7 @@ func NewCollectionPermission() resource.Resource {
 						Validators:          []validator.String{OneOfValidator("read", "write")},
 					},
 					"propagate": schema.BoolAttribute{
-						MarkdownDescription: "Also apply the permission to every descendant sub-collection (and revoke the whole subtree on delete). Only this edge is tracked in state: descendants never drift, and collections moved in/out of the subtree later are not re-reconciled (re-trigger with `-replace` if needed). Archived descendants are skipped except on delete; personal collections are never touched. Setting it back to false does NOT revoke already-propagated edges.",
+						MarkdownDescription: "Also apply the permission to every descendant sub-collection (and revoke the whole subtree on delete). Only this edge is tracked in state: descendants never drift, and collections moved in/out of the subtree later are not re-reconciled until the next update. Archived descendants are skipped except on delete; personal collections are never touched. Setting it back to false does NOT revoke already-propagated edges, overrides included.",
 						Optional:            true,
 						Computed:            true,
 						Default:             booldefault.StaticBool(false),
@@ -177,10 +179,16 @@ func NewCollectionPermission() resource.Resource {
 				Permission:   stringValue(permission),
 				Propagate:    types.BoolValue(state.Propagate.ValueBool()),
 			}
-			result.Overrides, err = collectionPermission.readOverrides(ctx, groupId, collectionId, state.Overrides)
+			var outside []string
+			result.Overrides, outside, err = collectionPermission.readOverrides(ctx, groupId, collectionId, state.Overrides)
 			if err != nil {
 				resp.Diagnostics.AddError("Get Error", fmt.Sprintf("Unable to get the overrides of collection %s: %s", collectionId, err))
 				return
+			}
+			if len(outside) > 0 {
+				resp.Diagnostics.AddAttributeWarning(path.Root("overrides"), "Overrides outside the collection",
+					fmt.Sprintf("Group %s no longer has the permission these overrides of collection %s say, and they are not sub-collections of it any more (moved out of it or permanently deleted): %s. %s",
+						groupId, collectionId, strings.Join(outside, ", "), leftoverAccess))
 			}
 			resp.Diagnostics.Append(resp.State.Set(ctx, &result)...)
 		},
@@ -215,18 +223,20 @@ func NewCollectionPermission() resource.Resource {
 			}
 
 			err := repositories.WithStableTree(func() error {
-				ids := []string{collectionId}
-				if state.Propagate.ValueBool() {
-					// Include archived descendants: no access may survive in the Trash.
-					descendants, err := collectionPermission.repository.Descendants(ctx, collectionId, true)
-					if err != nil {
-						return fmt.Errorf("unable to list sub-collections of %s: %w", collectionId, err)
+				return collectionPermission.repository.SetEdgesOf(ctx, state.GroupId.ValueString(), func() (map[string]string, error) {
+					edges := map[string]string{collectionId: "none"}
+					if state.Propagate.ValueBool() {
+						// Include archived descendants: no access may survive in the Trash.
+						descendants, err := collectionPermission.repository.Descendants(ctx, collectionId, true)
+						if err != nil {
+							return nil, fmt.Errorf("unable to list sub-collections of %s: %w", collectionId, err)
+						}
+						for _, d := range descendants {
+							edges[d.Id] = "none"
+						}
 					}
-					for _, d := range descendants {
-						ids = append(ids, d.Id)
-					}
-				}
-				return collectionPermission.repository.SetMany(ctx, state.GroupId.ValueString(), ids, "none")
+					return edges, nil
+				})
 			})
 			if err != nil {
 				resp.Diagnostics.AddError("Delete Error", fmt.Sprintf("Unable to revoke collection permission: %s", err))
@@ -257,7 +267,8 @@ func (c *CollectionPermission) ValidateConfig(ctx context.Context, req resource.
 }
 
 // ModifyPlan checks the overrides against the collection tree, so that a wrong id
-// fails the plan and not the apply. Only for a resource that is about to change:
+// fails the plan and not the apply, and warns about what else an update changes.
+// Only for a resource that is about to change:
 // a folder moved or deleted in the UI must not break unrelated plans.
 func (c *CollectionPermission) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() || req.Plan.Raw.Equal(req.State.Raw) || !c.configured {
@@ -265,14 +276,26 @@ func (c *CollectionPermission) ModifyPlan(ctx context.Context, req resource.Modi
 	}
 	var plan terraform.CollectionPermissionTerraformModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	if resp.Diagnostics.HasError() || plan.CollectionId.IsUnknown() || len(plan.Overrides.Elements()) == 0 {
-		return // no overrides, or not known until apply
+	var state *terraform.CollectionPermissionTerraformModel // nil on create
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || plan.CollectionId.IsUnknown() || !plan.Propagate.ValueBool() {
+		return // only one folder, or not known until apply
+	}
+	update := state != nil && state.Propagate.ValueBool() &&
+		state.GroupId.Equal(plan.GroupId) && state.CollectionId.Equal(plan.CollectionId) &&
+		!plan.Permission.IsUnknown() && !plan.Overrides.IsUnknown() &&
+		len(stringMap(plan.Overrides)) == len(plan.Overrides.Elements())
+	if !update && len(plan.Overrides.Elements()) == 0 {
+		return
 	}
 
 	descendants, err := c.repository.Descendants(ctx, plan.CollectionId.ValueString(), true)
 	if err != nil {
 		resp.Diagnostics.AddError("Plan Error", fmt.Sprintf("Unable to list sub-collections of %s: %s", plan.CollectionId.ValueString(), err))
 		return
+	}
+	if update {
+		c.warnUnnamedChanges(ctx, *state, plan, descendants, resp)
 	}
 	archived, err := checkOverrides(plan.CollectionId.ValueString(), slices.Sorted(maps.Keys(plan.Overrides.Elements())), descendants)
 	if err != nil {
@@ -281,9 +304,75 @@ func (c *CollectionPermission) ModifyPlan(ctx context.Context, req resource.Modi
 	}
 	if len(archived) > 0 {
 		resp.Diagnostics.AddAttributeWarning(path.Root("overrides"), "Archived collections in overrides",
-			fmt.Sprintf("Archived collections keep their own permissions, so these overrides of collection %s are not applied: %s. Remove them, or re-apply after restoring the collections.",
-				plan.CollectionId.ValueString(), strings.Join(archived, ", ")))
+			fmt.Sprintf("Archived collections keep their own permissions, so these overrides of collection %s are not applied: %s. Re-apply after restoring the collections. %s",
+				plan.CollectionId.ValueString(), strings.Join(archived, ", "), leftoverAccess))
 	}
+}
+
+// maxListed bounds how many folders a warning names.
+const maxListed = 20
+
+// warnUnnamedChanges tells which folders an update changes although nothing in the
+// configuration does. The plan has no other sign of it.
+func (c *CollectionPermission) warnUnnamedChanges(ctx context.Context, state, plan terraform.CollectionPermissionTerraformModel, descendants []repositories.Descendant, resp *resource.ModifyPlanResponse) {
+	groupId, overrides := plan.GroupId.ValueString(), stringMap(plan.Overrides)
+	live := make(map[string]string, len(descendants))
+	for _, d := range descendants {
+		permission, found, err := c.repository.Get(ctx, groupId, d.Id)
+		if err != nil {
+			resp.Diagnostics.AddError("Plan Error", fmt.Sprintf("Unable to get the permissions of group %s: %s", groupId, err))
+			return
+		}
+		if !found {
+			permission = "none"
+		}
+		live[d.Id] = permission
+	}
+	changes := unnamedChanges(descendants, live,
+		repositories.PropagatedEdges(descendants, state.Permission.ValueString(), stringMap(state.Overrides)),
+		repositories.PropagatedEdges(descendants, plan.Permission.ValueString(), overrides), overrides)
+	if len(changes) == 0 {
+		return
+	}
+	list := strings.Join(changes[:min(len(changes), maxListed)], ", ")
+	if len(changes) > maxListed {
+		list += fmt.Sprintf(" and %d more", len(changes)-maxListed)
+	}
+	resp.Diagnostics.AddWarning("Other sub-collections change too",
+		fmt.Sprintf("This update of group %s on collection %s writes its whole subtree, and some sub-collections have a permission it did not give them (moved in, restored, or changed by hand). They change too, with what they hold: %s. To give one of them another permission, add it to overrides.",
+			groupId, plan.CollectionId.ValueString(), list))
+}
+
+// unnamedChanges returns the folders with a permission that is neither the one the
+// resource gave them nor the planned one, as "id (now -> planned)". Without those
+// named in overrides, which the plan shows, and those inside one with the same change.
+func unnamedChanges(descendants []repositories.Descendant, live, given, planned, overrides map[string]string) []string {
+	change := map[string]string{}
+	for _, d := range descendants {
+		if _, named := overrides[d.Id]; !named && !d.Archived && live[d.Id] != given[d.Id] && live[d.Id] != planned[d.Id] {
+			change[d.Id] = live[d.Id] + " -> " + planned[d.Id]
+		}
+	}
+	var out []string
+	for _, d := range descendants {
+		own, changes := change[d.Id]
+		if !changes || (len(d.Ancestors) > 0 && change[d.Ancestors[len(d.Ancestors)-1]] == own) {
+			continue
+		}
+		out = append(out, fmt.Sprintf("%s (%s)", d.Id, own))
+	}
+	return out
+}
+
+// stringMap returns the known values of a map of strings.
+func stringMap(m types.Map) map[string]string {
+	out := make(map[string]string, len(m.Elements()))
+	for k, v := range m.Elements() {
+		if s, ok := v.(types.String); ok && !s.IsNull() && !s.IsUnknown() {
+			out[k] = s.ValueString()
+		}
+	}
+	return out
 }
 
 // checkOverrides returns the ids that are archived, and an error if any is not a
@@ -302,48 +391,58 @@ func checkOverrides(collectionId string, ids []string, descendants []repositorie
 		}
 	}
 	if len(outside) > 0 {
-		return nil, fmt.Errorf("not a sub-collection of %s (moved out of it, permanently deleted, personal, or a wrong id): %s. Fix or remove these overrides", collectionId, strings.Join(outside, ", "))
+		return nil, fmt.Errorf("not a sub-collection of %s (moved out of it, permanently deleted, personal, or a wrong id): %s. Fix or remove these overrides. %s", collectionId, strings.Join(outside, ", "), leftoverAccess)
 	}
 	return archived, nil
 }
 
+// leftoverAccess is what to know before removing an override of a collection that
+// the resource cannot write any more.
+const leftoverAccess = "Removing an override does not change the access the group has on that collection: if it should not keep it, revoke it in Metabase or manage it with its own resource."
+
 // readOverrides returns the overrides with the permission each folder has now.
 // Those that are not active sub-collections keep the declared value: an archived
 // one is hidden from the graph, and one moved or deleted is not this resource's.
-func (c *CollectionPermission) readOverrides(ctx context.Context, groupId string, collectionId string, declared types.Map) (types.Map, error) {
+// The latter are also returned in outside, if their permission is another one.
+func (c *CollectionPermission) readOverrides(ctx context.Context, groupId string, collectionId string, declared types.Map) (current types.Map, outside []string, err error) {
 	if len(declared.Elements()) == 0 {
-		return declared, nil
+		return declared, nil, nil
 	}
-	current := make(map[string]attr.Value, len(declared.Elements()))
+	live := make(map[string]attr.Value, len(declared.Elements()))
 	var differ []string
 	for id, value := range declared.Elements() {
-		current[id] = value
+		live[id] = value
 		permission, found, err := c.repository.Get(ctx, groupId, id)
 		if err != nil {
-			return declared, err
+			return declared, nil, err
 		}
 		if !found {
 			permission = "none"
 		}
 		if !value.Equal(stringValue(permission)) {
-			current[id] = stringValue(permission)
+			live[id] = stringValue(permission)
 			differ = append(differ, id)
 		}
 	}
 	if len(differ) == 0 {
-		return declared, nil
+		return declared, nil, nil
 	}
 
-	descendants, err := c.repository.Descendants(ctx, collectionId, false)
+	descendants, err := c.repository.Descendants(ctx, collectionId, true)
 	if err != nil {
-		return declared, err
+		return declared, nil, err
 	}
 	for _, id := range differ {
-		if !slices.ContainsFunc(descendants, func(d repositories.Descendant) bool { return d.Id == id }) {
-			current[id] = declared.Elements()[id]
+		i := slices.IndexFunc(descendants, func(d repositories.Descendant) bool { return d.Id == id })
+		if i < 0 {
+			outside = append(outside, id)
+		}
+		if i < 0 || descendants[i].Archived {
+			live[id] = declared.Elements()[id]
 		}
 	}
-	return types.MapValueMust(types.StringType, current), nil
+	slices.Sort(outside)
+	return types.MapValueMust(types.StringType, live), outside, nil
 }
 
 // apply validates the target collection and sets the permission, expanding to
@@ -382,22 +481,26 @@ func (c *CollectionPermission) apply(ctx context.Context, plan terraform.Collect
 // write sets the permission of the target and, with propagate, of its subtree.
 func (c *CollectionPermission) write(ctx context.Context, plan terraform.CollectionPermissionTerraformModel, overrides map[string]string) error {
 	collectionId := plan.CollectionId.ValueString()
-	edges := map[string]string{}
-	if plan.Propagate.ValueBool() {
-		descendants, err := c.repository.Descendants(ctx, collectionId, len(overrides) > 0)
-		if err != nil {
-			return fmt.Errorf("unable to list sub-collections of %s: %s", collectionId, err)
-		}
-		if _, err := checkOverrides(collectionId, slices.Sorted(maps.Keys(overrides)), descendants); err != nil {
-			return err
-		}
-		edges = repositories.PropagatedEdges(descendants, plan.Permission.ValueString(), overrides)
-	} else if len(overrides) > 0 { // propagate was unknown when the configuration was validated
+	if !plan.Propagate.ValueBool() && len(overrides) > 0 { // propagate was unknown when the configuration was validated
 		return errors.New("overrides need propagate = true")
 	}
-	edges[collectionId] = plan.Permission.ValueString()
 
-	if err := c.repository.SetEdges(ctx, plan.GroupId.ValueString(), edges); err != nil {
+	err := c.repository.SetEdgesOf(ctx, plan.GroupId.ValueString(), func() (map[string]string, error) {
+		edges := map[string]string{}
+		if plan.Propagate.ValueBool() {
+			descendants, err := c.repository.Descendants(ctx, collectionId, len(overrides) > 0)
+			if err != nil {
+				return nil, fmt.Errorf("unable to list sub-collections of %s: %s", collectionId, err)
+			}
+			if _, err := checkOverrides(collectionId, slices.Sorted(maps.Keys(overrides)), descendants); err != nil {
+				return nil, err
+			}
+			edges = repositories.PropagatedEdges(descendants, plan.Permission.ValueString(), overrides)
+		}
+		edges[collectionId] = plan.Permission.ValueString()
+		return edges, nil
+	})
+	if err != nil {
 		return fmt.Errorf("unable to set collection permission: %s", err)
 	}
 	return nil

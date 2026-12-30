@@ -362,6 +362,58 @@ func TestCollectionPermission_descendantsShareTheTree(t *testing.T) {
 	check("1", true, fmt.Sprintf("[2 3 %d 30]", created.Id))
 }
 
+// A collection created in the UI between listing the tree and writing must be in the
+// write: it copied the permission its parent had.
+func TestCollectionPermission_createdInTheUIDuringAWrite(t *testing.T) {
+	ctx := context.Background()
+	for _, firstWrite := range []bool{true, false} {
+		t.Run(fmt.Sprintf("firstWrite=%t", firstWrite), func(t *testing.T) {
+			f, client := newFakeMetabase(t)
+			f.collections = []map[string]any{{"id": 1, "location": "/"}}
+			f.graph["5"] = map[string]string{"1": "read"}
+			repo := NewCollectionPermissionRepository(client)
+			if firstWrite { // the list is older than the revision
+				if _, err := repo.Descendants(ctx, "1", false); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := repo.Set(ctx, "6", "1", "read"); err != nil {
+				t.Fatal(err)
+			}
+
+			created := false
+			create := func() {
+				resp, err := http.Post(f.URL+"/api/collection", "application/json", strings.NewReader("{}"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = resp.Body.Close()
+				created = true
+			}
+			if firstWrite {
+				create()
+			}
+			err := repo.SetEdgesOf(ctx, "5", func() (map[string]string, error) {
+				descendants, err := repo.Descendants(ctx, "1", false)
+				if err != nil {
+					return nil, err
+				}
+				if !created {
+					create()
+				}
+				edges := PropagatedEdges(descendants, "none", nil)
+				edges["1"] = "none"
+				return edges, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if perm, found, err := repo.Get(ctx, "5", strconv.Itoa(f.nextId)); err != nil || found {
+				t.Errorf("got (%q, %v), want no access", perm, err)
+			}
+		})
+	}
+}
+
 // A collection created while its parent's permission is being written must end up
 // with the new one: either it is in the write, or it copies it afterwards.
 func TestWithStableTree_createDuringAWrite(t *testing.T) {

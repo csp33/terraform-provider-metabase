@@ -86,6 +86,14 @@ func (r *CollectionPermissionRepository) SetMany(ctx context.Context, groupId st
 // SetEdges applies a permission per collection (collection id => "read", "write"
 // or "none") in ONE graph PUT. Edges not listed are left as they are.
 func (r *CollectionPermissionRepository) SetEdges(ctx context.Context, groupId string, edges map[string]string) error {
+	return r.SetEdgesOf(ctx, groupId, func() (map[string]string, error) { return edges, nil })
+}
+
+// SetEdgesOf is SetEdges for edges that depend on the collection tree. They are
+// worked out after knowing the revision they are written on, and again if Metabase
+// rejects it: creating a collection makes a new revision, so one created meanwhile
+// (e.g. in the UI) is never missing from the write.
+func (r *CollectionPermissionRepository) SetEdgesOf(ctx context.Context, groupId string, edgesOf func() (map[string]string, error)) error {
 	// Serialize in-process: writes race on the shared revision id.
 	collectionGraphMu.Lock()
 	defer collectionGraphMu.Unlock()
@@ -98,8 +106,15 @@ func (r *CollectionPermissionRepository) SetEdges(ctx context.Context, groupId s
 			if err != nil {
 				return 0, err
 			}
+			// Lists read before this revision may miss a collection it has.
+			collectionList(r.client, false).Invalidate()
+			collectionList(r.client, true).Invalidate()
 			return g.Revision, nil
 		})
+		if err != nil {
+			return err
+		}
+		edges, err := edgesOf()
 		if err != nil {
 			return err
 		}
