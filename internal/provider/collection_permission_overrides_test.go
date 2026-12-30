@@ -305,6 +305,15 @@ resource "metabase_collection_permission" "test" {
 			{Config: grant("a", true, `(metabase_collection.b.id) = "none"`), PlanOnly: true, ExpectError: regexp.MustCompile(`not a sub-collection`)},
 			{Config: grant("a", true, `(metabase_collection.top.id) = "none"`), PlanOnly: true, ExpectError: regexp.MustCompile(`not a sub-collection`)},
 			{Config: grant("a", true, `(metabase_collection.a.id) = "none"`), PlanOnly: true, ExpectError: regexp.MustCompile(`Override on the collection itself`)},
+			{Config: tree + `
+resource "metabase_collection_permission" "test" {
+  group_id      = metabase_permission_group.test.id
+  collection_id = "999998"
+  permission    = "read"
+  propagate     = true
+  overrides     = { "999999" = "none" }
+}
+`, PlanOnly: true, ExpectError: regexp.MustCompile(`no longer exists`)},
 			{Config: tree, PlanOnly: true}, // nothing was created by the steps above
 		},
 	})
@@ -356,6 +365,17 @@ func TestAccCollectionPermissionOverrides_movedAway(t *testing.T) {
 			},
 			{Config: config("write"), ExpectError: regexp.MustCompile(`not a sub-collection`)},
 			{Config: config("read"), PlanOnly: true}, // the failed plan wrote nothing
+			{
+				// Dropping the override works, and does not touch the folder.
+				Config: strings.Replace(config("write"), `(metabase_collection.b.id) = "write"`, "", 1),
+				Check: func(*terraform.State) error {
+					got, _, err := repositories.NewCollectionPermissionRepository(newTestMetabaseClient()).Get(context.Background(), groupId, bId)
+					if err == nil && got != "read" {
+						err = fmt.Errorf("got %q on the folder moved away, want read", got)
+					}
+					return err
+				},
+			},
 		},
 	})
 }

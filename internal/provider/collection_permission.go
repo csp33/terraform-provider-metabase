@@ -61,7 +61,8 @@ import (
 //   - an override must be a sub-collection of collection_id. Checked at plan
 //     time, only for resources that change, and again before writing.
 //   - an update warns at plan time about the folders it changes although the
-//     configuration does not name them (moved in, restored, changed by hand).
+//     configuration does not name them (moved in, restored, changed by hand), and
+//     about removed overrides whose access it cannot change (moved out, archived).
 //   - an archived override is skipped, with a warning, like any other archived
 //     sub-collection.
 func NewCollectionPermission() resource.Resource {
@@ -78,8 +79,8 @@ func NewCollectionPermission() resource.Resource {
 			return schema.Schema{
 				MarkdownDescription: "Permission of one permission group on one collection (an edge of the Metabase collection graph). Removing the resource revokes access (sets it to \"none\").\n\n" +
 					"With `propagate = true` the permission is also applied to every descendant sub-collection in a single graph update, like the UI's \"Also change sub-collections\" toggle (Metabase does not compute inheritance — a sub-collection only copies its parent's permissions when it is created). Only this edge is tracked in state: descendants are a side effect, so they never drift, and collections moved in or out of the subtree later are not re-reconciled: a moved collection keeps its own permissions until the next update of this resource, which writes the whole subtree again. The plan of that update warns about the sub-collections that change although the configuration does not name them.\n\n" +
-					"`overrides` are the parts of that subtree with another permission, for example a private folder inside a shared one. Each folder gets the permission of the nearest override above it (itself included), or else `permission`. The collections named in `overrides` are tracked in state, unlike the rest of the subtree: a permission changed by hand on a collection below one of them is not detected. A collection moved into a `\"none\"` override also keeps its permissions until the next update: if a `metabase_collection` is moved in the same apply, add it to `depends_on`, so that it is moved first. Removing an override gives the collection back the permission above it, unless it is no longer inside `collection_id` or it is archived: then its access stays as it is, and has to be revoked in Metabase or managed with its own resource. In a module, use `null` and not `{}` as the default: going from none to `{}` is an update, which writes the whole subtree again.\n\n" +
-					"Never use two of these resources for the same group on a collection and on another one below it: they would overwrite each other. To turn the lower one into an override, or to drop it because the upper one now covers it, remove it from the state without destroying it (a `removed` block with `destroy = false`, or `terraform state rm`): destroying it could revoke what the upper one has just granted.\n\n" +
+					"`overrides` are the parts of that subtree with another permission, for example a private folder inside a shared one. Each folder gets the permission of the nearest override above it (itself included), or else `permission`. The collections named in `overrides` are tracked in state, unlike the rest of the subtree: a permission changed by hand on a collection below one of them is not detected. A collection moved into a `\"none\"` override also keeps its permissions until the next update: if a `metabase_collection` is moved in the same apply, add it to `depends_on`, so that it is moved first. Removing an override gives the collection back the permission above it, unless it is no longer inside `collection_id` or it is archived: then its access stays as it is, and has to be revoked in Metabase or managed with its own resource (the plan warns about it). Destroying the resource does not revoke the access of one that is no longer inside either. In a module, use `null` and not `{}` as the default: going from none to `{}` is an update, which writes the whole subtree again.\n\n" +
+					"Never use two of these resources for the same group on a collection and on another one below it: they would overwrite each other. To turn the lower one into an override, or to drop it because the upper one now covers it, remove it from the state without destroying it (a `removed` block with `destroy = false`, or `terraform state rm`): destroying it could revoke what the upper one has just granted. If the upper one does not change in the same apply, the lower collection keeps the permission it had: re-apply the upper one with `-replace`. For the same reason, do not destroy the upper one and create the lower one in the same apply: use two.\n\n" +
 					"Edge cases: personal collections are never touched. Archived (trashed) collections are skipped on create/update — restoring one recovers its own permissions untouched — and included on delete, so no access survives in the Trash; if the target collection itself is archived the resource freezes (clean plan) and creating onto it fails explicitly. If the collection was permanently deleted (Trash emptied), recreate it (e.g. with `metabase_collection`) or remove the grant.\n\n" +
 					"A grant on `collection_id = \"root\"` (the virtual \"Our Analytics\" collection) with `propagate = true` expands to EVERY non-personal collection, and a collection created afterwards copies the permissions of its parent (root for a top-level one) — the natural shape for groups that must see or curate everything. Note that write access on root is also what allows creating new top-level collections.",
 				Attributes: map[string]schema.Attribute{
@@ -296,9 +297,18 @@ func (c *CollectionPermission) ModifyPlan(ctx context.Context, req resource.Modi
 	}
 	if update {
 		c.warnUnnamedChanges(ctx, *state, plan, descendants, resp)
+		c.warnLeftovers(ctx, *state, plan, descendants, resp)
 	}
 	archived, err := checkOverrides(plan.CollectionId.ValueString(), slices.Sorted(maps.Keys(plan.Overrides.Elements())), descendants)
 	if err != nil {
+		collectionId := plan.CollectionId.ValueString()
+		var notFound *metabase.NotFoundError
+		if collectionId != "root" {
+			if _, cerr := c.collections.Get(ctx, collectionId); errors.As(cerr, &notFound) {
+				resp.Diagnostics.AddAttributeError(path.Root("collection_id"), "Collection not found", missingCollection(collectionId))
+				return
+			}
+		}
 		resp.Diagnostics.AddAttributeError(path.Root("overrides"), "Wrong overrides", err.Error())
 		return
 	}
@@ -341,6 +351,40 @@ func (c *CollectionPermission) warnUnnamedChanges(ctx context.Context, state, pl
 	resp.Diagnostics.AddWarning("Other sub-collections change too",
 		fmt.Sprintf("This update of group %s on collection %s writes its whole subtree, and some sub-collections have a permission it did not give them (moved in, restored, or changed by hand). They change too, with what they hold: %s. To give one of them another permission, add it to overrides.",
 			groupId, plan.CollectionId.ValueString(), list))
+}
+
+// warnLeftovers tells which overrides an update drops without changing the access of
+// their folder, because the resource does not write it any more.
+func (c *CollectionPermission) warnLeftovers(ctx context.Context, state, plan terraform.CollectionPermissionTerraformModel, descendants []repositories.Descendant, resp *resource.ModifyPlanResponse) {
+	groupId, kept := plan.GroupId.ValueString(), stringMap(plan.Overrides)
+	var left []string
+	for id, permission := range stringMap(state.Overrides) {
+		i := slices.IndexFunc(descendants, func(d repositories.Descendant) bool { return d.Id == id })
+		if _, ok := kept[id]; ok || (i >= 0 && !descendants[i].Archived) {
+			continue
+		}
+		if i < 0 { // moved out: what it has now. The graph hides an archived one.
+			live, found, err := c.repository.Get(ctx, groupId, id)
+			if err != nil {
+				resp.Diagnostics.AddError("Plan Error", fmt.Sprintf("Unable to get the permissions of group %s: %s", groupId, err))
+				return
+			}
+			if !found {
+				continue
+			}
+			permission = live
+		}
+		if permission != "none" {
+			left = append(left, fmt.Sprintf("%s (%s)", id, permission))
+		}
+	}
+	if len(left) == 0 {
+		return
+	}
+	slices.Sort(left)
+	resp.Diagnostics.AddAttributeWarning(path.Root("overrides"), "Access left on removed overrides",
+		fmt.Sprintf("Group %s keeps its access on these overrides removed from collection %s, because they were moved out of it or are archived: %s. %s",
+			groupId, plan.CollectionId.ValueString(), strings.Join(left, ", "), leftoverAccess))
 }
 
 // unnamedChanges returns the folders with a permission that is neither the one the
@@ -394,6 +438,10 @@ func checkOverrides(collectionId string, ids []string, descendants []repositorie
 		return nil, fmt.Errorf("not a sub-collection of %s (moved out of it, permanently deleted, personal, or a wrong id): %s. Fix or remove these overrides. %s", collectionId, strings.Join(outside, ", "), leftoverAccess)
 	}
 	return archived, nil
+}
+
+func missingCollection(id string) string {
+	return fmt.Sprintf("collection %s no longer exists (permanently deleted?) — recreate it (e.g. with metabase_collection) or remove this grant", id)
 }
 
 // leftoverAccess is what to know before removing an override of a collection that
@@ -454,7 +502,7 @@ func (c *CollectionPermission) apply(ctx context.Context, plan terraform.Collect
 		col, err := c.collections.Get(ctx, collectionId)
 		var notFound *metabase.NotFoundError
 		if errors.As(err, &notFound) {
-			return fmt.Errorf("collection %s no longer exists (permanently deleted?) — recreate it (e.g. with metabase_collection) or remove this grant", collectionId)
+			return errors.New(missingCollection(collectionId))
 		}
 		if err != nil {
 			return fmt.Errorf("unable to check collection %s: %s", collectionId, err)
