@@ -39,8 +39,8 @@ func (r *CollectionRepository) Create(ctx context.Context, name string, parentId
 	}
 
 	// Serialize in-process (see collectionCreateMaxAttempts).
-	collectionCreateMu.Lock()
-	defer collectionCreateMu.Unlock()
+	collectionTreeMu.Lock()
+	defer collectionTreeMu.Unlock()
 	defer invalidateCollections(r.client)
 
 	var resp *http.Response
@@ -100,6 +100,8 @@ func (r *CollectionRepository) Update(ctx context.Context, id string, name *stri
 		body["archived"] = false
 	}
 
+	collectionTreeMu.Lock()
+	defer collectionTreeMu.Unlock()
 	defer invalidateCollections(r.client)
 	resp, err := r.client.Put(ctx, path, body)
 	if err != nil {
@@ -114,6 +116,8 @@ func (r *CollectionRepository) Update(ctx context.Context, id string, name *stri
 // delete, since collections hold data). Idempotent on 404.
 func (r *CollectionRepository) Archive(ctx context.Context, id string) error {
 	path := fmt.Sprintf("/api/collection/%s", id)
+	collectionTreeMu.Lock()
+	defer collectionTreeMu.Unlock()
 	defer invalidateCollections(r.client)
 	resp, err := r.client.Put(ctx, path, map[string]any{"archived": true})
 	if err != nil {

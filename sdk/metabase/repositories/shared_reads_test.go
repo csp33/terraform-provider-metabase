@@ -36,6 +36,7 @@ type fakeMetabase struct {
 	memberships map[int][2]int // id => user, group
 	nextId      int
 	oldVersion  bool             // answers every graph PUT with the whole graph
+	listsTrash  bool             // some 0.50 versions: the active listing has the archived ones too
 	fail        func(string) int // "METHOD path" => status to fail with, or 0
 }
 
@@ -99,7 +100,8 @@ func (f *fakeMetabase) serve(w http.ResponseWriter, req *http.Request) {
 	case op == "GET /api/collection":
 		out := []map[string]any{}
 		for _, c := range f.collections {
-			if archived, _ := c["archived"].(bool); archived == (req.URL.Query().Get("archived") == "true") {
+			archived, _ := c["archived"].(bool)
+			if wantArchived := req.URL.Query().Get("archived") == "true"; archived == wantArchived || (f.listsTrash && !wantArchived) {
 				out = append(out, c)
 			}
 		}
@@ -108,6 +110,10 @@ func (f *fakeMetabase) serve(w http.ResponseWriter, req *http.Request) {
 		f.nextId++
 		c := map[string]any{"id": f.nextId, "location": "/1/"}
 		f.collections = append(f.collections, c)
+		for _, edges := range f.graph { // copies its parent's permissions, in a new revision
+			edges[strconv.Itoa(f.nextId)] = edges["1"]
+		}
+		f.revision++
 		answer(c)
 	case op == "GET /api/user":
 		data := []any{}
@@ -315,13 +321,19 @@ func TestCollectionPermission_descendantsShareTheTree(t *testing.T) {
 		{"id": 11, "location": "/"}, // not under 1, although "11" starts with "1"
 		{"id": 12, "location": "/11/"},
 		{"id": 20, "location": "/", "personal_owner_id": owner},
+		{"id": 21, "location": "/20/"}, // inside a personal one
 		{"id": 30, "location": "/1/", "archived": true},
 		{"id": 31, "location": "/", "archived": true, "type": "trash"},
+		{"id": 32, "location": "/20/", "archived": true}, // archived, inside an active personal one
 	}
 	repo := NewCollectionPermissionRepository(client)
 	check := func(id string, archived bool, want string) {
 		t.Helper()
-		got, err := repo.ListDescendants(ctx, id, archived)
+		descendants, err := repo.Descendants(ctx, id, archived)
+		got := []string{}
+		for _, d := range descendants {
+			got = append(got, d.Id)
+		}
 		if err != nil || fmt.Sprint(got) != want {
 			t.Errorf("descendants of %s (archived %t): got (%v, %v), want %s", id, archived, got, err, want)
 		}
@@ -331,6 +343,7 @@ func TestCollectionPermission_descendantsShareTheTree(t *testing.T) {
 		check("1", true, "[2 3 30]")
 		check("2", false, "[3]")
 		check("root", false, "[1 2 3 11 12]")
+		check("root", true, "[1 2 3 11 12 30]")
 	}
 	f.expectCalls(t, map[string]int{getTree: 1, getTrash: 1})
 
@@ -340,6 +353,60 @@ func TestCollectionPermission_descendantsShareTheTree(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("1", false, fmt.Sprintf("[2 3 %d]", created.Id))
+
+	f.mu.Lock()
+	f.listsTrash = true
+	f.mu.Unlock()
+	invalidateCollections(client)
+	check("1", false, fmt.Sprintf("[2 3 %d]", created.Id))
+	check("1", true, fmt.Sprintf("[2 3 %d 30]", created.Id))
+}
+
+// A collection created while its parent's permission is being written must end up
+// with the new one: either it is in the write, or it copies it afterwards.
+func TestWithStableTree_createDuringAWrite(t *testing.T) {
+	ctx := context.Background()
+	f, client := newFakeMetabase(t)
+	f.collections = []map[string]any{{"id": 1, "location": "/"}}
+	f.graph["5"] = map[string]string{"1": "read"}
+	repo := NewCollectionPermissionRepository(client)
+
+	created := make(chan string, 1)
+	err := WithStableTree(func() error {
+		descendants, err := repo.Descendants(ctx, "1", false)
+		if err != nil {
+			return err
+		}
+		go func() {
+			c, err := NewCollectionRepository(client).Create(ctx, "new", nil, nil)
+			if err != nil {
+				t.Error(err)
+				created <- ""
+				return
+			}
+			created <- strconv.Itoa(c.Id)
+		}()
+		time.Sleep(50 * time.Millisecond) // enough for the create to get in, if it could
+		edges := PropagatedEdges(descendants, "none", nil)
+		edges["1"] = "none"
+		return repo.SetEdges(ctx, "5", edges)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := <-created
+	if perm, found, err := repo.Get(ctx, "5", id); err != nil || found {
+		t.Errorf("collection %s created during the write: got (%q, %v), want no access", id, perm, err)
+	}
+	// Creating a collection makes a new revision: the next write does not waste a PUT on the old one.
+	if err := repo.Set(ctx, "5", "1", "read"); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if n := f.calls[putGraph]; n != 2 {
+		t.Errorf("expected 2 graph PUTs, got %d", n)
+	}
 }
 
 func TestUser_sharedList(t *testing.T) {

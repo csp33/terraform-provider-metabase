@@ -6,9 +6,13 @@ package provider
 import (
 	"context"
 	"fmt"
+	"maps"
+	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
 // lowercaseValidator rejects non-lowercase values: Metabase lowercases emails
@@ -73,4 +77,35 @@ func (v oneOfValidator) ValidateString(_ context.Context, req validator.StringRe
 		"Invalid value",
 		fmt.Sprintf("%q must be one of: %s", value, strings.Join(v.allowed, ", ")),
 	)
+}
+
+var numericID = regexp.MustCompile(`^[1-9][0-9]*$`)
+
+// collectionOverridesValidator checks a map of collection id => permission.
+type collectionOverridesValidator struct{}
+
+func (v collectionOverridesValidator) Description(_ context.Context) string {
+	return "keys must be numeric collection ids and values one of none, read, write"
+}
+
+func (v collectionOverridesValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (v collectionOverridesValidator) ValidateMap(ctx context.Context, req validator.MapRequest, resp *validator.MapResponse) {
+	elements := req.ConfigValue.Elements() // none if the map is null or unknown
+	for _, id := range slices.Sorted(maps.Keys(elements)) {
+		at := req.Path.AtMapKey(id)
+		if !numericID.MatchString(id) {
+			resp.Diagnostics.AddAttributeError(at, "Invalid collection id", fmt.Sprintf("%q is not a numeric collection id.", id))
+		}
+		value, ok := elements[id].(types.String)
+		if !ok || value.IsNull() {
+			resp.Diagnostics.AddAttributeError(at, "Invalid value", fmt.Sprintf("The override of collection %s has no value. Use \"none\" to deny access.", id))
+			continue
+		}
+		result := &validator.StringResponse{}
+		OneOfValidator("none", "read", "write").ValidateString(ctx, validator.StringRequest{Path: at, ConfigValue: value}, result)
+		resp.Diagnostics.Append(result.Diagnostics...)
+	}
 }

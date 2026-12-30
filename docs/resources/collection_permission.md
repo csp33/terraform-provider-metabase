@@ -5,6 +5,8 @@ subcategory: ""
 description: |-
   Permission of one permission group on one collection (an edge of the Metabase collection graph). Removing the resource revokes access (sets it to "none").
   With propagate = true the permission is also applied to every descendant sub-collection in a single graph update, like the UI's "Also change sub-collections" toggle (Metabase does not compute inheritance — a sub-collection only copies its parent's permissions when it is created). Only this edge is tracked in state: descendants are a side effect, so they never drift, and collections moved in or out of the subtree later are not re-reconciled (re-trigger with terraform apply -replace=...).
+  overrides are the parts of that subtree with another permission, for example a private folder inside a shared one. Each folder gets the permission of the nearest override above it (itself included), or else permission. The collections named in overrides are tracked in state, unlike the rest of the subtree: a permission changed by hand on a collection below one of them is not detected. In a module, use null and not {} as the default: going from none to {} is an update, which writes the whole subtree again.
+  Never use two of these resources for the same group on a collection and on another one below it: they would overwrite each other. To turn the lower one into an override, or to drop it because the upper one now covers it, remove it from the state without destroying it (a removed block with destroy = false): destroying it could revoke what the upper one has just granted.
   Edge cases: personal collections are never touched. Archived (trashed) collections are skipped on create/update — restoring one recovers its own permissions untouched — and included on delete, so no access survives in the Trash; if the target collection itself is archived the resource freezes (clean plan) and creating onto it fails explicitly. If the collection was permanently deleted (Trash emptied), recreate it (e.g. with metabase_collection) or remove the grant.
   A grant on collection_id = "root" (the virtual "Our Analytics" collection) with propagate = true expands to EVERY non-personal collection, and Metabase copies root's permissions to collections created at any level afterwards — the natural shape for groups that must see or curate everything. Note that write access on root is also what allows creating new top-level collections.
 ---
@@ -14,6 +16,10 @@ description: |-
 Permission of one permission group on one collection (an edge of the Metabase collection graph). Removing the resource revokes access (sets it to "none").
 
 With `propagate = true` the permission is also applied to every descendant sub-collection in a single graph update, like the UI's "Also change sub-collections" toggle (Metabase does not compute inheritance — a sub-collection only copies its parent's permissions when it is created). Only this edge is tracked in state: descendants are a side effect, so they never drift, and collections moved in or out of the subtree later are not re-reconciled (re-trigger with `terraform apply -replace=...`).
+
+`overrides` are the parts of that subtree with another permission, for example a private folder inside a shared one. Each folder gets the permission of the nearest override above it (itself included), or else `permission`. The collections named in `overrides` are tracked in state, unlike the rest of the subtree: a permission changed by hand on a collection below one of them is not detected. In a module, use `null` and not `{}` as the default: going from none to `{}` is an update, which writes the whole subtree again.
+
+Never use two of these resources for the same group on a collection and on another one below it: they would overwrite each other. To turn the lower one into an override, or to drop it because the upper one now covers it, remove it from the state without destroying it (a `removed` block with `destroy = false`): destroying it could revoke what the upper one has just granted.
 
 Edge cases: personal collections are never touched. Archived (trashed) collections are skipped on create/update — restoring one recovers its own permissions untouched — and included on delete, so no access survives in the Trash; if the target collection itself is archived the resource freezes (clean plan) and creating onto it fails explicitly. If the collection was permanently deleted (Trash emptied), recreate it (e.g. with `metabase_collection`) or remove the grant.
 
@@ -46,6 +52,19 @@ resource "metabase_collection_permission" "internal_viewers" {
   permission    = "read"
   propagate     = true
 }
+
+# Read access to a collection and its whole subtree, except for two parts of it.
+resource "metabase_collection_permission" "support" {
+  group_id      = metabase_permission_group.support.id
+  collection_id = "15"
+  permission    = "read"
+  propagate     = true
+  overrides = {
+    "120" = "none"  # no access to 120 nor to anything below it...
+    "131" = "read"  # ...except 131, which is inside 120
+    "140" = "write" # and write access to 140 and what it holds
+  }
+}
 ```
 
 <!-- schema generated by tfplugindocs -->
@@ -59,6 +78,7 @@ resource "metabase_collection_permission" "internal_viewers" {
 
 ### Optional
 
+- `overrides` (Map of String) Sub-collections with another permission than the propagated one: a map of collection id => `"none"`, `"read"` or `"write"`. Requires `propagate = true`. Each override also covers everything below it, unless a deeper override says otherwise. Everything is written in a single graph update, and overrides are tracked in state. Every id must be a sub-collection of `collection_id`: this is checked at plan time when the resource changes, so if the same change moves a collection into the subtree, apply the move first.
 - `propagate` (Boolean) Also apply the permission to every descendant sub-collection (and revoke the whole subtree on delete). Only this edge is tracked in state: descendants never drift, and collections moved in/out of the subtree later are not re-reconciled (re-trigger with `-replace` if needed). Archived descendants are skipped except on delete; personal collections are never touched. Setting it back to false does NOT revoke already-propagated edges.
 
 ### Read-Only
